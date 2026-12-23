@@ -53,6 +53,7 @@ JOB_ATTENTION = "job.attention"
 PIPELINE_STEP = "pipeline.step"
 USAGE = "usage"
 NDR_RECEIVED = "ndr.received"
+SHIPMENT_ACTION = "shipment.action"
 
 #: Kinds that end their source: nothing more comes from that task or watch.
 TERMINAL_KINDS = frozenset(

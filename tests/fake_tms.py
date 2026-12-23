@@ -58,6 +58,9 @@ class FakeTms:
         parts = request.url.path.strip("/").split("/")[1:]
         if parts == ["ndr"]:
             return self._list(request.url.params)
+        if parts[0] == "pincodes":
+            served = parts[1] != "999999"
+            return httpx.Response(200, json={"valid": True, "serviceable": served})
         if parts[0] == "shipments" and parts[1] in self.shipments:
             shipment = self.shipments[parts[1]]
             if len(parts) == 2:
@@ -72,7 +75,17 @@ class FakeTms:
         return httpx.Response(
             200,
             json={
-                "data": [{"ndr_id": f"NDR{a}", "awb": a} for a in chunk],
+                "data": [
+                    {
+                        "ndr_id": f"NDR{a}",
+                        "awb": a,
+                        "brand": "Plum",
+                        "reason_code": "CUSTOMER_NOT_REACHABLE",
+                        "customer": {"name": "Test", "phone": "9000000001"},
+                        "address": {"line1": "old", "city": "Mumbai", "pincode": "400013"},
+                    }
+                    for a in chunk
+                ],
                 "next_page": page + 1 if page * size < len(awbs) else None,
             },
         )

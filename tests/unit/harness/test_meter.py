@@ -232,7 +232,7 @@ def test_every_listed_price_names_its_date_and_public_source() -> None:
         PRICES
     )
     for model, price in PRICES.items():
-        assert price.provider in ("anthropic", "openai"), model
+        assert price.provider in ("anthropic", "openai", "google"), model
         assert price.source.startswith("https://") and price.date, model
         assert price.write_1h >= price.write_5m >= price.input > price.read, model
 

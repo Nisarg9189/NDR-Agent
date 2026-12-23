@@ -9,3 +9,5 @@ ndr_events.jsonl
 sample_conversations.jsonl
 client_brief.md
 kickoff_transcript.md
+# Downloaded model weights
+models/

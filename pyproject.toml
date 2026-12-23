@@ -13,6 +13,18 @@ dependencies = [
     "httpx>=0.28.1,<1",
     "jsonschema>=4.23,<5",
     "pydantic>=2.13,<3",
+    "fastapi>=0.168.1",
+    "uvicorn>=0.57.0",
+    "langchain-google-genai>=4.5.4",
+    "langgraph-checkpoint-postgres>=3.3.0",
+    "psycopg[binary]>=3.3.10",
+]
+
+[project.optional-dependencies]
+pii = [
+    "numpy>=2",
+    "onnxruntime>=1.20",
+    "tokenizers>=0.20,<0.23",
 ]
 
 [dependency-groups]
@@ -25,6 +37,7 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+pythonpath = ["."]
 filterwarnings = ["ignore::DeprecationWarning"]
 
 [tool.ruff]

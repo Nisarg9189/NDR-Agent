@@ -113,8 +113,8 @@ cache_read = 0.80
 
 # Gemini 3.6 Flash's list price doubles on 2027-01-01 (input 1.50, output 7.50, cache_read 0.15).
 [google]
-source = "https://aistudio.google.com/docs/models/gemini-3.6-flash"
-date = 2026-12-22
+source = "https://aistudio.google.com/docs/pricing"
+date = 2026-12-24
 
 [google.models."gemini-3.6-flash"]
 input = 0.75
@@ -122,3 +122,10 @@ output = 3.75
 cache_write_5m = 0.75
 cache_write_1h = 0.75
 cache_read = 0.075
+
+[google.models."gemini-3.5-flash-lite"]
+input = 0.30
+output = 2.50
+cache_write_5m = 0.30
+cache_write_1h = 0.30
+cache_read = 0.03

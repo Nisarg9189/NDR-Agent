@@ -34,7 +34,7 @@ from ndr_agent.harness.privacy import mask_text
 from ndr_agent.harness.protocols import WakeTarget
 from ndr_agent.harness.watch import LineParser, WatchRunner
 from ndr_agent.helpers import LocalHelpers
-from ndr_agent.lead import DEFAULT_MODEL, gemini
+from ndr_agent.lead import DEFAULT_MODEL, LEARNING_MODEL, gemini
 from ndr_agent.learning import Learning
 from ndr_agent.llm_redact import LlmRedactor
 from ndr_agent.redact import AddressRedactor, Span, tidy
@@ -120,6 +120,7 @@ class Runtime:
         self,
         *,
         model: BaseChatModel,
+        helper_model: BaseChatModel | None = None,
         store: Any,
         secret: bytes,
         tms_url: str = SANDBOX_URL,
@@ -143,7 +144,7 @@ class Runtime:
             gpu_usd_per_second=gpu_usd_per_second,
         )
         self.timeline = Timeline(self.bus, store)
-        self.helpers = LocalHelpers(model, self.bus, redact=redact)
+        self.helpers = LocalHelpers(helper_model or model, self.bus, redact=redact)
         self.learning = None
         if learning:
             self.learning = Learning(
@@ -309,6 +310,8 @@ async def open_runtime(
         if database_url:
             raise RuntimeError("set NDR_PHONE_SECRET when DATABASE_URL is set")
         secret = secrets.token_bytes(32)
+    # A model passed in does both jobs, so tests need no key.
+    helper_model = model or gemini(env.get("NDR_LEARNING_MODEL") or LEARNING_MODEL)
     model = model or gemini(env.get("NDR_MODEL", DEFAULT_MODEL))
     # Loaded before serving: a missing file or package stops the start, not one customer's turn.
     folder = env.get("NDR_PII_MODEL")
@@ -331,6 +334,7 @@ async def open_runtime(
         runtime = Runtime(
             checkpointer=checkpointer,
             model=model,
+            helper_model=helper_model,
             store=opened,
             secret=secret,
             tms_url=env.get("NDR_TMS_URL", SANDBOX_URL),

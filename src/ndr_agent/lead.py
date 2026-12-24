@@ -18,6 +18,8 @@ from ndr_agent.middleware.profile import register_profile
 from ndr_agent.redact import Span
 
 DEFAULT_MODEL = "gemini-3.6-flash"
+#: Writes the learning notes: about a ninth of the cost, and it never talks to a customer.
+LEARNING_MODEL = "gemini-3.5-flash-lite"
 INSTRUCTIONS = Path(__file__).with_name("instructions.md")
 #: The NDR fields the model is told, with the city. Name, phone and address are left out on purpose.
 FACTS = ("brand", "reason_code", "courier_remark", "attempt_no", "payment_mode", "cod_amount")

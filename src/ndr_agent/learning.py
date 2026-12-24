@@ -75,15 +75,17 @@ Most conversations are routine and teach nothing: then give no observations. Nev
 If a saved note already says it, rate that note and do not write it again.
 
 Answer with this JSON and nothing else:
-{{"observations": [{{"text": "...", "evidence": ["..."]}}],
+{{"observations": [{{"text": "<the note>", "evidence": ["<what in the conversation shows it>"]}}],
   "ratings": [{{"id": "o-...", "helpful": true}}]}}
-Rate only saved notes this conversation bears out (true) or goes against (false).
+With nothing to teach, "observations" is []. Rate only saved notes this conversation bears out (true) or goes against (false).
 """
 
 #: A note with any of these is dropped, whatever the review was told.
 _BANNED = re.compile(
     r"\d|https?:|refund|discount|cashback|waive|\balways\b|\bnever\b", re.IGNORECASE
 )
+#: Shorter than this is the answer format copied back ("..."), not a note.
+MIN_WORDS = 4
 #: What one review may add.
 MAX_NOTES = 2
 
@@ -170,7 +172,11 @@ class Learning:
         for rating in ratings if isinstance(ratings, list) else []:
             if isinstance(rating, dict) and isinstance(rating.get("helpful"), bool):
                 await self._notes.vote(skill, str(rating.get("id")), rating["helpful"])
-        usable = [p for p in parse_proposals(report) if not _BANNED.search(p["text"])]
+        usable = [
+            p
+            for p in parse_proposals(report)
+            if len(p["text"].split()) >= MIN_WORDS and not _BANNED.search(p["text"])
+        ]
         for proposal in usable[:MAX_NOTES]:
             await self._notes.add(
                 skill,

@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.store.memory import InMemoryStore
 
 from ndr_agent.harness.learning import ObservationStore
+from ndr_agent.harness.meter import cost_of
+from ndr_agent.lead import LEARNING_MODEL
 from ndr_agent.runtime import open_runtime
 from tests.fake_tms import FakeTms
 from tests.unit.test_api import Scripted, _call, _tomorrow
@@ -104,3 +107,34 @@ async def test_notes_with_numbers_offers_of_money_or_absolute_rules_are_dropped(
     async with open_runtime(model=_model(), store=store, env=env) as rt:
         await rt.learning._apply(SKILL, json.dumps({"observations": [{"text": t} for t in texts]}))
     assert [n.text for n in await ObservationStore(store).list(SKILL)] == [texts[-1]]
+
+
+async def test_the_notes_are_written_by_their_own_cheaper_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lead = _model(
+        AIMessage("Tomorrow morning?"),
+        _call("reschedule", date_iso=_tomorrow(), slot="morning"),
+        AIMessage("Booked."),
+    )
+    lite = _model()
+    monkeypatch.setattr(
+        "ndr_agent.runtime.gemini", lambda name: lite if name == LEARNING_MODEL else lead
+    )
+    env = {"NDR_PHONE_SECRET": "s", "NDR_LEARNING": "1"}
+    async with open_runtime(transport=FakeTms().transport(), env=env) as rt:
+        chat, _ = await rt.start("lite", await rt.rescue_for("lite")[1].ndr("DLV0001"))
+        for text in ("tomorrow morning", "yes"):
+            await rt.reply(chat.id, text)
+        await rt.learning.drain()
+    assert (len(lite.reviews), lead.reviews, lite.seen) == (1, [], [])
+    assert cost_of({"input_tokens": 1_000_000, "output_tokens": 0}, LEARNING_MODEL).usd == 0.30
+
+
+async def test_the_answer_format_copied_back_is_not_kept_as_a_note() -> None:
+    env = {"NDR_PHONE_SECRET": "s", "NDR_LEARNING": "1"}
+    async with open_runtime(model=_model(), transport=FakeTms().transport(), env=env) as rt:
+        for text in ("...", "<the note>", NOTE):
+            report = json.dumps({"observations": [{"text": text, "evidence": ["..."]}]})
+            await rt.learning._apply(SKILL, report)
+        assert [n.text for n in await ObservationStore(rt._store).list(SKILL)] == [NOTE]

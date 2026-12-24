@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime
 
 from langchain.agents.middleware import AgentMiddleware
@@ -29,6 +29,7 @@ def build_middleware(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     bus: ev.EventBus | None = None,
     redact: Callable[[str], list[Span]] | None = None,
+    languages: Sequence[str] | None = None,
 ) -> list[AgentMiddleware]:
     """`redact` finds addresses to hide from the model; None sends them as typed."""
     return [
@@ -37,7 +38,7 @@ def build_middleware(
         ToolErrorBoundary(),
         PhoneMaskMiddleware(),
         *([AddressMaskMiddleware(redact)] if redact else []),
-        TodayMiddleware(clock=clock),
+        TodayMiddleware(clock=clock, **({"languages": languages} if languages else {})),
         ReplyCheckMiddleware(),
         ModelFailureBoundary(),
         model_retry(),

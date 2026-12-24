@@ -93,3 +93,47 @@ def test_the_local_model_finds_an_address(text: str) -> None:
     hidden = " | ".join(text[a:b] for a, b, _ in redactor(text))
     assert any(word in hidden for word in ("Sector 21", "Lane 4", "Green Park"))
     assert text.split()[-1] in hidden
+
+
+async def test_the_provider_s_signature_is_sent_back_unchanged() -> None:
+    signature = "AbC+411038/9876543210=="
+    block = {"type": "text", "text": "ok 411038", "extras": {"signature": signature}}
+    model = _model(AIMessage("fine"))
+    agent = create_deep_agent(model=model, tools=[], middleware=build_middleware([], redact=_find))
+
+    await agent.ainvoke({"messages": [AIMessage([block]), ("user", "hello")]})
+
+    sent = next(m for m in model.seen[0] if m.type == "ai").content[0]
+    assert sent["extras"] == {"signature": signature}
+    assert "411038" not in sent["text"]
+
+
+async def test_a_stray_short_find_does_not_break_other_text() -> None:
+    def find(text: str) -> list[Span]:
+        spans = [(m, m + 1, "ADDRESS") for m in [text.find("1")] if m >= 0]
+        return spans + ([(0, 4, "ADDRESS")] if text.startswith("Road") else [])
+
+    model = _model(AIMessage("ok"))
+    agent = create_deep_agent(model=model, tools=[], middleware=build_middleware([], redact=find))
+
+    await agent.ainvoke({"messages": [("user", "Road 1 on 2026-12-31, Roadside")]})
+
+    seen = model.seen[0][-2].text
+    assert seen == "[ADDRESS_1] 1 on 2026-12-31, Roadside"
+
+
+def test_half_a_word_is_widened_to_the_whole_word() -> None:
+    text = "B-17, MG Road"
+
+    spans = tidy(text, [(2, 3, "ADDRESS"), (6, 13, "ADDRESS")])
+
+    assert [text[a:b] for a, b, _ in spans] == [text]
+
+
+def test_marks_around_an_address_are_not_part_of_it() -> None:
+    from ndr_agent.middleware.address import _Vault
+
+    vault = _Vault(lambda text: [(text.index("*"), text.index("?") + 1, "ADDRESS")])
+    vault.learn("Is it **Flat 2, Baner Road**?")
+    assert vault.hide("Flat 2, Baner Road") == "[ADDRESS_1]"
+    assert vault.restore({"line1": "[ADDRESS_1]"}) == {"line1": "Flat 2, Baner Road"}

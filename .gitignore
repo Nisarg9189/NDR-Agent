@@ -11,3 +11,6 @@ client_brief.md
 kickoff_transcript.md
 # Downloaded model weights
 models/
+# Built web pages and their packages
+frontend/*/node_modules/
+frontend/*/dist/

@@ -14,9 +14,10 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.tools import tool
 
 from ndr_agent.harness import events as ev
+from ndr_agent.messages import UNAVAILABLE
 from ndr_agent.middleware import build_middleware
 from ndr_agent.middleware.call_limit import CALL_LIMIT_NOTE
-from ndr_agent.middleware.model_retry import UNAVAILABLE_NOTE, model_retry
+from ndr_agent.middleware.model_retry import model_retry
 from ndr_agent.middleware.profile import register_profile
 from ndr_agent.middleware.reply_check import SAFE_REPLIES, promises
 
@@ -147,7 +148,7 @@ async def test_a_passing_failure_is_retried() -> None:
 async def test_an_outage_ends_the_turn_with_a_note() -> None:
     model = _scripted(*[httpx.ConnectError("down")] * 3)
     messages = await _turn(model)
-    assert messages[-1].text == UNAVAILABLE_NOTE and len(model.seen) == 3
+    assert messages[-1].text == UNAVAILABLE["en"] and len(model.seen) == 3
 
 
 async def test_a_bug_is_not_hidden() -> None:
@@ -200,3 +201,24 @@ async def test_a_phone_number_from_a_tool_or_an_earlier_reply_is_masked_too() ->
     model = _scripted(_call("lookup", order="1"), AIMessage("ok"))
     await _turn(model)
     assert "90000" not in _said(model.seen[-1]) and "[phone ••2]" in _said(model.seen[-1])
+
+
+@pytest.mark.parametrize(
+    ("text", "wanted"),
+    [
+        ("Address galat hai", "Roman letters"),
+        ("पता गलत है", "in Devanagari script"),
+        ("முகவரி தவறு", "Tamil script"),
+        ("I want it tomorrow", "Answer in English"),
+    ],
+)
+async def test_the_model_is_told_which_language_to_answer_in(text: str, wanted: str) -> None:
+    model = _scripted(AIMessage("ok"))
+    await _turn(model, text)
+    assert wanted in _said(model.seen[-1])
+
+
+async def test_no_language_is_claimed_when_none_shows() -> None:
+    model = _scripted(AIMessage("ok"))
+    await _turn(model, "ok")
+    assert "Answer in" not in _said(model.seen[-1])

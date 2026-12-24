@@ -21,11 +21,12 @@ from langchain_core.exceptions import ModelError
 from langchain_core.messages import AIMessage
 from langgraph.errors import GraphBubbleUp
 
+from ndr_agent import messages
+
 _LOGGER = logging.getLogger(__name__)
 
 #: `response_metadata["partial"]` on the note below: the app hands such a conversation to ops.
 UNAVAILABLE = "model_unavailable"
-UNAVAILABLE_NOTE = "Sorry, I could not process that just now. Our team will follow up with you."
 
 
 def _chain(error: BaseException) -> Iterator[BaseException]:
@@ -77,5 +78,5 @@ class ModelFailureBoundary(AgentMiddleware):
             if not is_transient(error):
                 raise
             _LOGGER.warning("[model] unavailable (%s)", type(error).__name__)
-            note = AIMessage(UNAVAILABLE_NOTE, response_metadata={"partial": UNAVAILABLE})
+            note = AIMessage(messages.UNAVAILABLE["en"], response_metadata={"partial": UNAVAILABLE})
             return ModelResponse(result=[note])

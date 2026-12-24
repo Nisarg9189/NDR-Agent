@@ -13,7 +13,7 @@ from langgraph.store.memory import InMemoryStore
 from ndr_agent.adapters.channel import StoreChannel
 from ndr_agent.adapters.conversations import ConversationStore
 from ndr_agent.adapters.tms import RateLimiter, TmsClient
-from ndr_agent.tools.tms_tools import NOT_CONFIRMED, NOT_OURS, build_tms_tools
+from ndr_agent.tools.tms_tools import NOT_CONFIRMED, NOT_OURS, build_tms_tools, tidy_address
 from tests.fake_tms import FakeTms
 
 AWB = "DLV0001"
@@ -41,10 +41,19 @@ class Rig:
         self.id = (await self.conversations.start(awb=AWB, phone="9000000001")).id
         return self
 
-    async def call(self, name: str, **args: Any) -> str:
+    async def call(self, name: str, *, said: bool = True, **args: Any) -> str:
+        """`said`: the customer has written the pincode, or said yes to the day and slot."""
+        if said and name == "reschedule":
+            await self.asks(f"{args['date_iso']} in the {args['slot']}?")
+        if said and "pincode" in args:
+            await self.conversations.add(self.id, "customer", args["pincode"])
         tool = next(t for t in self.tools if t.name == name)
         runtime = SimpleNamespace(config={"configurable": {"thread_id": self.id}})
         return await tool.coroutine(runtime=runtime, **args)
+
+    async def asks(self, question: str, answer: str = "yes") -> None:
+        await self.conversations.add(self.id, "agent", question)
+        await self.conversations.add(self.id, "customer", answer)
 
     @property
     def shipment(self) -> dict[str, Any]:
@@ -81,21 +90,113 @@ async def test_an_address_we_cannot_deliver_to_is_not_saved(pincode: str) -> Non
     assert answer.startswith("REFUSED") and rig.tms.writes() == []
 
 
+async def test_a_number_is_not_a_landmark() -> None:
+    rig = await Rig().open()
+    answer = await rig.call(
+        "update_address", line1="Flat 2", city="Pune", pincode="411001", landmark="40002"
+    )
+    assert answer.startswith("REFUSED") and rig.tms.writes() == []
+
+
+async def test_a_mistyped_pincode_is_not_saved_in_the_street_line() -> None:
+    rig = await Rig().open()
+    address = {"city": "Pune", "pincode": "411001"}
+    answer = await rig.call("update_address", line1="Flat 2 40002 Road", **address)
+    assert answer.startswith("REFUSED") and rig.tms.writes() == []
+    await rig.call("update_address", line1="Flat 2, 40002", **address)
+    assert rig.shipment["address"]["line1"] == "Flat 2"
+
+
+@pytest.mark.parametrize(
+    ("line1", "landmark", "tidy"),
+    [
+        ("Plot 9, Lane 4", "landmark SBI ATM", ("Plot 9, Lane 4", "SBI ATM")),
+        ("Plot 9, landmark Reliance Fresh", "", ("Plot 9", "Reliance Fresh")),
+        ("Plot 9, landmark Reliance", "Fresh", ("Plot 9", "Reliance Fresh")),
+        ("Plot 9, landmark SBI ATM", "SBI ATM", ("Plot 9", "SBI ATM")),
+        ("Plot 9, landmark SBI ATM, 40002", "", ("Plot 9", "SBI ATM")),
+        ("Plot 9, near", "SBI ATM", ("Plot 9", "SBI ATM")),
+        ("Plot 9, ke paas", "SBI ATM", ("Plot 9", "SBI ATM")),
+        ("Flat 2, Landmark Towers, MG Road", "", ("Flat 2, Landmark Towers, MG Road", "")),
+        ("Flat 2, Nearby Colony", "Nearline Mall", ("Flat 2, Nearby Colony", "Nearline Mall")),
+    ],
+)
+def test_the_landmark_ends_up_in_its_own_field(
+    line1: str, landmark: str, tidy: tuple[str, str]
+) -> None:
+    assert tidy_address(line1, landmark) == tidy
+
+
+async def test_a_city_is_saved_by_the_name_the_tms_uses() -> None:
+    rig = await Rig().open()
+    await rig.call("update_address", line1="Flat 2", city="Bangalore", pincode="560001")
+    assert rig.shipment["address"]["city"] == "Bengaluru"
+
+
+async def test_the_word_landmark_is_not_left_in_the_street_line() -> None:
+    rig = await Rig().open()
+    await rig.call(
+        "update_address", line1="B-17, Green Park, landmark", city="Pune", pincode="411001"
+    )
+    assert rig.shipment["address"]["line1"] == "B-17, Green Park"
+
+
+@pytest.mark.parametrize("status", ["DELIVERED", "RTO_CONFIRMED"])
+async def test_a_finished_shipment_is_not_changed(status: str) -> None:
+    rig = await Rig().open()
+    rig.shipment["status"] = status
+    for name, args in (
+        ("reschedule", {"date_iso": "2026-12-23", "slot": "evening"}),
+        ("update_address", {"line1": "Flat 2", "city": "Pune", "pincode": "411001"}),
+        ("switch_to_prepaid", {}),
+    ):
+        assert (await rig.call(name, **args)).startswith("REFUSED")
+    assert rig.tms.writes() == []
+    assert (await rig.call("stop_messaging", goodbye="Bye.")).startswith("DONE")
+    assert rig.shipment["opted_out"]
+
+
+async def test_a_city_in_the_street_line_has_to_match() -> None:
+    rig = await Rig().open()
+    address = {"line1": "Flat 12, Baner Road, Pune", "pincode": "411045"}
+    answer = await rig.call("update_address", city="Mumbai", **address)
+    assert answer.startswith("REFUSED") and "Pune" in answer and rig.tms.writes() == []
+    assert (await rig.call("update_address", city="Pune", **address)).startswith("DONE")
+    assert rig.shipment["address"]["line1"] == "Flat 12, Baner Road"
+
+
+async def test_an_address_without_a_landmark_is_confirmed_once() -> None:
+    rig = await Rig().open()
+    for _ in range(2):
+        answer = await rig.call("update_address", line1="Flat 2", city="Pune", pincode="411001")
+        assert answer.startswith("DONE")
+    assert rig.shipment["address"]["landmark"] is None and len(rig.tms.writes()) == 1
+
+
 async def test_an_address_and_then_a_landmark_are_saved() -> None:
     rig = await Rig().open()
     await rig.call("update_address", line1="Flat 2", city="Pune", pincode="411001")
     assert (await rig.call("add_landmark", landmark="Near the park")).startswith("DONE")
     assert rig.shipment["address"] == {
         "line1": "Flat 2",
-        "landmark": "Near the park",
+        "landmark": "the park",
         "city": "Pune",
         "pincode": "411001",
     }
 
 
+async def test_a_first_message_cannot_return_the_parcel() -> None:
+    rig = await Rig().open()
+    await rig.conversations.add(rig.id, "customer", "Discount do toh le lunga")
+    assert (await rig.call("confirm_return", reason="discount")).startswith("REFUSED")
+    assert rig.tms.writes() == []
+
+
 async def test_prepaid_and_return_reach_the_tms() -> None:
     rig = await Rig().open()
     assert (await rig.call("switch_to_prepaid")).startswith("DONE")
+    for text in ("I do not want it", "Yes"):
+        await rig.conversations.add(rig.id, "customer", text)
     assert (await rig.call("confirm_return", reason="refused")).startswith("DONE")
     assert [e["event"] for e in rig.shipment["timeline"]][1:] == [
         "PAYMENT_LINK_SENT",
@@ -132,12 +233,58 @@ class Scripted(GenericFakeChatModel):
 
 async def test_a_deep_agent_calls_a_tool_for_its_own_conversation() -> None:
     rig = await Rig().open()
+    await rig.asks("Kal subah?", "haan")
     call = {"name": "reschedule", "args": {"date_iso": "2026-12-23", "slot": "morning"}, "id": "1"}
     model = Scripted(messages=iter([AIMessage("", tool_calls=[call]), AIMessage("Booked.")]))
     agent = create_deep_agent(model=model, tools=rig.tools)
     result = await agent.ainvoke(
-        {"messages": [("user", "kal subah")]}, config={"configurable": {"thread_id": rig.id}}
+        {"messages": [("user", "haan")]}, config={"configurable": {"thread_id": rig.id}}
     )
     (answer,) = [m for m in result["messages"] if isinstance(m, ToolMessage)]
     assert answer.content.startswith("DONE")
     assert rig.shipment["next_attempt"] == {"date": "2026-12-23", "slot": "morning"}
+
+
+NEW = {"line1": "Flat 2, Baner Road", "city": "Pune"}
+
+
+async def test_a_pincode_the_customer_never_gave_is_neither_checked_nor_saved() -> None:
+    rig = await Rig().open()
+    await rig.conversations.add(rig.id, "customer", "Flat 2, Baner Road, 98411001")
+    await rig.conversations.add(rig.id, "agent", "Is it 411001?")
+    for answer in (
+        await rig.call("check_pincode", said=False, pincode="411001"),
+        await rig.call("update_address", said=False, pincode="411001", **NEW),
+    ):
+        assert answer.startswith("REFUSED: the customer has not given this pincode")
+    assert rig.tms.writes() == []
+
+
+@pytest.mark.parametrize("wrote", ["pin 411 001", "४११००१", "Pune-411001.", "4-1-1-0-0-1"])
+async def test_a_pincode_counts_however_the_customer_wrote_it(wrote: str) -> None:
+    rig = await Rig().open()
+    await rig.conversations.add(rig.id, "customer", wrote)
+    answer = await rig.call("update_address", said=False, pincode="411001", **NEW)
+    assert answer.startswith("DONE")
+
+
+async def test_the_same_pincode_is_read_from_the_order() -> None:
+    rig = await Rig().open()
+    address = {"line1": "Flat 2, Hill Road", "city": "Mumbai", "pincode": "same"}
+    assert (await rig.call("update_address", said=False, **address)).startswith("DONE")
+    assert rig.shipment["address"]["pincode"] == "400013"
+
+
+async def test_a_day_and_slot_are_not_booked_before_they_are_read_back() -> None:
+    rig = await Rig().open()
+    book = {"date_iso": "2026-12-23", "slot": "evening", "said": False}
+    await rig.conversations.add(rig.id, "customer", "tomorrow evening")
+    assert (await rig.call("reschedule", **book)).startswith("REFUSED: not confirmed")
+    await rig.asks("Morning, afternoon or evening?", "tomorrow evening")
+    assert (await rig.call("reschedule", **book)).startswith("REFUSED: not confirmed")
+    await rig.asks("Tomorrow evening, is that right?", "no, the day after")
+    other = book | {"date_iso": "2026-12-24"}
+    assert (await rig.call("reschedule", **other)).startswith("REFUSED: not confirmed")
+    assert rig.tms.writes() == []
+    await rig.asks("Thursday evening, is that right?")
+    assert (await rig.call("reschedule", **other)).startswith("DONE")

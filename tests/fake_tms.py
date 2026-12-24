@@ -16,7 +16,12 @@ class FakeTms:
             awb: {
                 "awb": awb,
                 "payment_mode": "COD",
-                "address": {"line1": "old", "landmark": "", "city": "Mumbai", "pincode": "400013"},
+                "address": {
+                    "line1": "old",
+                    "landmark": None,
+                    "city": "Mumbai",
+                    "pincode": "400013",
+                },
                 "next_attempt": None,
                 "opted_out": False,
                 "timeline": [{"event": "DELIVERY_FAILED"}],
@@ -94,7 +99,7 @@ class FakeTms:
         if action == "address":
             if shipment["opted_out"]:
                 return _error(409, "OPTED_OUT")
-            shipment["address"] = body
+            shipment["address"] = {**body, "landmark": body.get("landmark") or None}
         elif action == "reattempt":
             shipment["next_attempt"] = {"date": body["date"], "slot": body["slot"]}
         elif action == "payment-mode":

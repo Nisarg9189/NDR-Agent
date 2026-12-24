@@ -28,8 +28,8 @@ from ndr_agent.adapters.write_job import ConfirmedWrite, PermanentWriteError
 SANDBOX_URL = "https://d2fx6o52qv8n2b.cloudfront.net"
 PER_MINUTE = 30
 PER_PAGE = 50
-#: Requests per window that the feed leaves free, so a full poll cannot stall a conversation.
-FEED_RESERVE = 10
+#: Requests per window that the feed and reminders leave free for customers waiting for a reply.
+LIVE_RESERVE = 10
 
 Sleep = Callable[[float], Awaitable[None]]
 
@@ -98,6 +98,30 @@ def limiter_for(api_key: str) -> RateLimiter:
     return _LIMITERS.setdefault(hashlib.sha256(api_key.encode()).hexdigest(), RateLimiter())
 
 
+class ShipmentWrite(ConfirmedWrite):
+    """A write checked against the shipment. Someone who has just read it can pass it to
+    `start_from`, which saves the first check's request; every later check reads it again."""
+
+    def __init__(
+        self,
+        key: str,
+        *,
+        apply: Callable[[], Awaitable[None]],
+        read: Callable[[], Awaitable[dict[str, Any]]],
+        applied: Callable[[dict[str, Any]], bool],
+    ) -> None:
+        self._known: dict[str, Any] | None = None
+
+        async def is_applied() -> bool:
+            known, self._known = self._known, None
+            return applied(await read() if known is None else known)
+
+        super().__init__(key, apply=apply, is_applied=is_applied)
+
+    def start_from(self, shipment: dict[str, Any]) -> None:
+        self._known = shipment
+
+
 class TmsClient:
     def __init__(
         self,
@@ -138,7 +162,7 @@ class TmsClient:
                 "GET",
                 "/v1/ndr",
                 params={"status": "open", "page": page, "per_page": PER_PAGE},
-                reserve=FEED_RESERVE,
+                reserve=LIVE_RESERVE,
             )
             found.update({ndr["ndr_id"]: ndr for ndr in body["data"]})
             page = body["next_page"]
@@ -154,8 +178,8 @@ class TmsClient:
         body = await self._request("GET", "/v1/ndr", params={"awb": awb})
         return body["data"][0] if body["data"] else None
 
-    async def shipment(self, awb: str) -> dict[str, Any]:
-        return await self._request("GET", f"/v1/shipments/{_segment(awb)}")
+    async def shipment(self, awb: str, *, reserve: int = 0) -> dict[str, Any]:
+        return await self._request("GET", f"/v1/shipments/{_segment(awb)}", reserve=reserve)
 
     async def pincode(self, code: str) -> dict[str, Any]:
         """`{"valid": bool, "serviceable": bool}`: check both before taking a new address."""
@@ -166,7 +190,7 @@ class TmsClient:
 
     # -- writes -------------------------------------------------------------------------------
 
-    def reschedule(self, awb: str, date: str, slot: str, note: str = "") -> ConfirmedWrite:
+    def reschedule(self, awb: str, date: str, slot: str, note: str = "") -> ShipmentWrite:
         wanted = {"date": date, "slot": slot}
         return self._write(
             awb,
@@ -177,7 +201,7 @@ class TmsClient:
 
     def update_address(
         self, awb: str, *, line1: str, city: str, pincode: str, landmark: str = ""
-    ) -> ConfirmedWrite:
+    ) -> ShipmentWrite:
         address = {"line1": line1, "landmark": landmark, "city": city, "pincode": pincode}
         return self._write(
             awb,
@@ -190,7 +214,7 @@ class TmsClient:
             ),
         )
 
-    def switch_to_prepaid(self, awb: str) -> ConfirmedWrite:
+    def switch_to_prepaid(self, awb: str) -> ShipmentWrite:
         """The TMS sends the customer the payment link."""
         return self._write(
             awb,
@@ -199,7 +223,7 @@ class TmsClient:
             lambda shipment: str(shipment.get("payment_mode", "")).startswith("PREPAID"),
         )
 
-    def confirm_rto(self, awb: str, reason: str) -> ConfirmedWrite:
+    def confirm_rto(self, awb: str, reason: str) -> ShipmentWrite:
         return self._write(
             awb,
             "rto",
@@ -209,7 +233,7 @@ class TmsClient:
             ),
         )
 
-    def opt_out(self, awb: str) -> ConfirmedWrite:
+    def opt_out(self, awb: str) -> ShipmentWrite:
         """After this the TMS refuses address writes, so save any outcome first."""
         return self._write(awb, "opt-out", {}, lambda shipment: bool(shipment.get("opted_out")))
 
@@ -219,7 +243,7 @@ class TmsClient:
         action: str,
         body: Mapping[str, Any],
         applied: Callable[[dict[str, Any]], bool],
-    ) -> ConfirmedWrite:
+    ) -> ShipmentWrite:
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:12]
         key = f"{awb}:{action}:{digest}"
         path = f"/v1/shipments/{_segment(awb)}/{action}"
@@ -227,10 +251,7 @@ class TmsClient:
         async def apply() -> None:
             await self._request("POST", path, body=body, headers={"Idempotency-Key": key})
 
-        async def is_applied() -> bool:
-            return applied(await self.shipment(awb))
-
-        return ConfirmedWrite(key, apply=apply, is_applied=is_applied)
+        return ShipmentWrite(key, apply=apply, read=lambda: self.shipment(awb), applied=applied)
 
     # -- the wire -----------------------------------------------------------------------------
 

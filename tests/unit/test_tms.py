@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from ndr_agent.adapters.tms import (
-    FEED_RESERVE,
+    LIVE_RESERVE,
     RateLimiter,
     TmsClient,
     TmsRefused,
@@ -145,12 +145,12 @@ async def test_the_limiter_holds_the_31st_request_for_the_window() -> None:
 async def test_the_feed_leaves_room_for_conversations() -> None:
     clock = Clock()
     limiter = RateLimiter(clock=clock, sleep=clock.sleep)
-    for _ in range(30 - FEED_RESERVE):
-        await limiter.acquire(reserve=FEED_RESERVE)
-    for _ in range(FEED_RESERVE):
+    for _ in range(30 - LIVE_RESERVE):
+        await limiter.acquire(reserve=LIVE_RESERVE)
+    for _ in range(LIVE_RESERVE):
         await limiter.acquire()
     assert clock.slept == []
-    await limiter.acquire(reserve=FEED_RESERVE)
+    await limiter.acquire(reserve=LIVE_RESERVE)
     assert clock.slept == [60]
 
 

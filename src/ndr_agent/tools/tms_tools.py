@@ -24,8 +24,7 @@ from pydantic import Field
 
 from ndr_agent.adapters.channel import Channel
 from ndr_agent.adapters.conversations import Conversation, ConversationStore
-from ndr_agent.adapters.tms import TmsClient, TmsError
-from ndr_agent.adapters.write_job import ConfirmedWrite
+from ndr_agent.adapters.tms import ShipmentWrite, TmsClient, TmsError
 from ndr_agent.readback import was_read_back
 from ndr_agent.redact import CITIES, city_at_end
 
@@ -111,24 +110,25 @@ def build_tms_tools(
             raise _Refused(NOT_OURS)
         return conversation
 
-    async def finished(awb: str) -> str:
-        """Why the shipment can no longer be changed, or why we cannot tell; empty if it can."""
-        try:
-            why = FINISHED.get(str((await tms.shipment(awb)).get("status")))
-        except TmsError:
-            return NOT_CONFIRMED
-        if why is None:
-            return ""
-        return f"REFUSED: {why}. Tell the customer, and hand over if they disagree."
-
-    async def run(write: ConfirmedWrite, done: str, *, always: bool = False) -> str:
+    async def run(write: ShipmentWrite, done: str, *, always: bool = False) -> str:
         """`always` sends the change whatever the shipment's status: an opt-out must not wait."""
         awb, action = write.key.split(":")[:2]
-        result = ("" if always else await finished(awb)) or await attempt(write, done)
+        result = ("" if always else await blocked(awb, write)) or await attempt(write, done)
         note(awb, f"tms.{action}", result)
         return result
 
-    async def attempt(write: ConfirmedWrite, done: str) -> str:
+    async def blocked(awb: str, write: ShipmentWrite) -> str:
+        """Why the shipment can no longer be changed, or why we cannot tell; empty if it can."""
+        try:
+            shipment = await tms.shipment(awb)
+        except TmsError:
+            return NOT_CONFIRMED
+        if why := FINISHED.get(str(shipment.get("status"))):
+            return f"REFUSED: {why}. Tell the customer, and hand over if they disagree."
+        write.start_from(shipment)
+        return ""
+
+    async def attempt(write: ShipmentWrite, done: str) -> str:
         try:
             await write.submit()
             while (progress := await write.poll()).state == "running":

@@ -20,7 +20,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from ndr_agent import messages
 from ndr_agent.adapters.channel import Channel
 from ndr_agent.adapters.conversations import Conversation, ConversationStore
-from ndr_agent.adapters.tms import TmsClient, TmsError
+from ndr_agent.adapters.tms import LIVE_RESERVE, TmsClient, TmsError
 from ndr_agent.brands import BrandRules, Brands
 from ndr_agent.harness import events as ev
 from ndr_agent.harness.protocols import Waker, WakeTarget
@@ -43,6 +43,8 @@ REMIND, HAND_OVER = "remind", "hand_over"
 #: Silence before the one reminder, and after it before ops takes over. It counts from our first
 #: message and again from each customer message, until the delivery is settled.
 REMINDER_AFTER = timedelta(hours=1)
+#: How long the order's details are used before they are read again.
+DETAILS_FOR = timedelta(minutes=30)
 #: Customer messages the agent answers in one conversation, so no one can run up model costs.
 MESSAGE_LIMIT = 30
 #: Stands for the failed delivery, so the history the model reads starts with a user turn.
@@ -84,6 +86,8 @@ class Rescue:
         self._clock = clock
         self._tools = build_tms_tools(tms, conversations, channel, clock=clock, note=note)
         self._locks: dict[str, asyncio.Lock] = {}
+        #: Each shipment's NDR and when it goes stale. In memory only: it holds the phone number.
+        self._details: dict[str, tuple[datetime, Mapping[str, Any]]] = {}
         #: The newest message of each conversation that is still being answered.
         self._latest: dict[str, tuple[str, asyncio.Task[list[str]]]] = {}
 
@@ -98,6 +102,7 @@ class Rescue:
         if language not in rules.languages:
             language, guessed = rules.fallback, False
         awb, ndr_id = str(ndr["awb"]), str(ndr.get("ndr_id") or "")
+        self._remember(awb, ndr)
         async with self._lock(f"awb:{awb}"):
             conversation = await self._conversations.started(key) if key else None
             if conversation is None:
@@ -244,17 +249,27 @@ class Rescue:
     async def due(self, conversation_id: str, kind: str) -> None:
         """The waker's delivery: one reminder, then the conversation goes to ops. A shipment that
         finished meanwhile closes the conversation without a message."""
+        conversation = await self._conversations.get(conversation_id)
+        if conversation.status != "open":
+            return
+        before = await self._conversations.messages(conversation_id)
+        # Read before taking the lock: this may wait for the rate limit, and the customer may write.
+        try:
+            shipment = await self._tms.shipment(conversation.awb, reserve=LIVE_RESERVE)
+        except TmsError:
+            shipment = None
         async with self._lock(conversation_id):
             conversation = await self._conversations.get(conversation_id)
             if conversation.status != "open":
                 return
-            try:
-                status = str((await self._tms.shipment(conversation.awb)).get("status"))
-            except TmsError:
+            if len(await self._conversations.messages(conversation_id)) != len(before):
+                return  # they wrote meanwhile, which set a new timer
+            if shipment is None:
                 # "Still waiting" may be untrue, so a person looks instead.
                 await self._conversations.update(conversation_id, status="human")
                 self._note(conversation.awb, "handed_to_ops", "shipment status unreadable")
                 return
+            status = str(shipment.get("status"))
             if status in FINISHED:
                 await self._conversations.update(conversation_id, status="closed")
                 self._note(conversation.awb, "closed", FINISHED[status])
@@ -291,7 +306,7 @@ class Rescue:
         """Answer the customer. True once a change is saved, now or earlier in the chat, or may have
         been: a reminder that the parcel is still waiting would then be wrong."""
         try:
-            ndr = await self._tms.ndr(conversation.awb) or {}
+            ndr = await self._ndr(conversation.awb)
             notes = ""
             if self._learning:
                 notes = await self._learning.prompt(conversation.reason_code)
@@ -316,6 +331,8 @@ class Rescue:
             _LOGGER.warning("[rescue] turn failed: %s", type(error).__name__)
             await self._hand_over(conversation.id)
             return False
+        if any(isinstance(m, ToolMessage) and m.name in OUTCOMES for m in turn):
+            self._details.pop(conversation.awb, None)  # the city or payment may have changed
         for message in turn:
             # A crashed tool may have written or not, and the customer hears we will check.
             if isinstance(message, ToolMessage) and message.status == "error":
@@ -338,6 +355,19 @@ class Rescue:
             and (m.status == "error" or m.text.startswith(("DONE", NOT_CONFIRMED)))
             for m in result["messages"]
         )
+
+    async def _ndr(self, awb: str) -> Mapping[str, Any]:
+        until, ndr = self._details.get(awb, (None, {}))
+        if until is None or until <= self._clock():
+            ndr = await self._tms.ndr(awb) or {}
+            if ndr:
+                self._remember(awb, ndr)
+        return ndr
+
+    def _remember(self, awb: str, ndr: Mapping[str, Any]) -> None:
+        now = self._clock()
+        self._details = {k: v for k, v in self._details.items() if v[0] > now}
+        self._details[awb] = (now + DETAILS_FOR, ndr)
 
     async def _unseen(
         self, conversation_id: str, lead: Any, config: Mapping[str, Any]

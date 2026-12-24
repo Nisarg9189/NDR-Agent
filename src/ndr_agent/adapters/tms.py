@@ -115,6 +115,10 @@ class TmsClient:
             timeout=10.0,
             transport=transport,
         )
+        #: Whether the last request got an answer; `None` before the first one.
+        self.reachable: bool | None = None
+        #: When `reachable` was last learned, as a Unix time.
+        self.checked_at = 0.0
         self._limiter = limiter or limiter_for(api_key)
         self._attempts = attempts
         self._sleep = sleep
@@ -139,6 +143,11 @@ class TmsClient:
             found.update({ndr["ndr_id"]: ndr for ndr in body["data"]})
             page = body["next_page"]
         return list(found.values())
+
+    async def first_ndrs(self) -> list[dict[str, Any]]:
+        """The first page of open NDRs: one request."""
+        params = {"status": "open", "page": 1, "per_page": PER_PAGE}
+        return (await self._request("GET", "/v1/ndr", params=params))["data"]
 
     async def ndr(self, awb: str) -> dict[str, Any] | None:
         """The NDR for one shipment, open or closed, with the customer and reason."""
@@ -175,7 +184,8 @@ class TmsClient:
             "address",
             address,
             lambda shipment: all(
-                (shipment.get("address") or {}).get(key, "") == value
+                # The TMS gives an empty landmark back as null.
+                ((shipment.get("address") or {}).get(key) or "") == value
                 for key, value in address.items()
             ),
         )
@@ -248,6 +258,8 @@ class TmsClient:
                     failure = "429"
                     self._limiter.pause(_retry_after(response))
                     continue
+                if response.status_code < 500:
+                    self.reachable, self.checked_at = True, time.time()
                 if response.is_success:
                     try:
                         return response.json()
@@ -261,6 +273,7 @@ class TmsClient:
                 break
             if attempt + 1 < self._attempts:
                 await self._sleep(min(8.0, 0.5 * 2**attempt) * random.uniform(0.5, 1.0))
+        self.reachable, self.checked_at = False, time.time()
         raise TmsUnavailable(f"{method} {path}: {failure}")
 
 

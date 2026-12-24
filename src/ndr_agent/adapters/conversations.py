@@ -24,6 +24,8 @@ CONVERSATIONS = ("ndr", "conversations")
 MESSAGES = ("ndr", "messages")
 #: The caller's key (an NDR id) to the conversation it started.
 STARTED = ("ndr", "started")
+#: An AWB to its latest conversation, and the NDR that one is about.
+CURRENT = ("ndr", "current")
 OPTED_OUT = ("ndr", "opted_out")
 _PAGE = 500
 
@@ -42,6 +44,8 @@ class Conversation:
     language: str
     created_at: str
     status: Status = "open"
+    #: When a newer conversation about the same shipment took over from this one.
+    replaced_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -78,12 +82,13 @@ class ConversationStore:
         reason_code: str = "",
         language: str = "",
         key: str | None = None,
+        ndr_id: str = "",
     ) -> Conversation:
         """A new conversation. With `key`, a second call returns the first one's, so the feed can
         safely repeat itself."""
         async with self._lock(f"start:{key}"):
-            if key is not None and (item := await self._store.aget(STARTED, key)) is not None:
-                return await self.get(item.value["id"])
+            if key is not None and (first := await self.started(key)) is not None:
+                return first
             conversation = Conversation(
                 id=f"c-{uuid.uuid4().hex}",
                 awb=awb,
@@ -94,9 +99,19 @@ class ConversationStore:
                 created_at=self._clock().isoformat(),
             )
             await self._put(conversation)
+            await self._store.aput(CURRENT, awb, {"id": conversation.id, "ndr_id": ndr_id})
             if key is not None:
                 await self._store.aput(STARTED, key, {"id": conversation.id})
             return conversation
+
+    async def started(self, key: str) -> Conversation | None:
+        item = await self._store.aget(STARTED, key)
+        return await self.get(item.value["id"]) if item else None
+
+    async def current(self, awb: str) -> tuple[Conversation, str] | None:
+        """The shipment's latest conversation, with the id of the NDR it is about."""
+        item = await self._store.aget(CURRENT, awb)
+        return (await self.get(item.value["id"]), item.value["ndr_id"]) if item else None
 
     async def get(self, conversation_id: str) -> Conversation:
         item = await self._store.aget(CONVERSATIONS, conversation_id)
@@ -110,11 +125,16 @@ class ConversationStore:
         return sorted((Conversation(**v) for v in values), key=lambda c: (c.created_at, c.id))
 
     async def update(
-        self, conversation_id: str, *, status: Status | None = None, language: str | None = None
+        self,
+        conversation_id: str,
+        *,
+        status: Status | None = None,
+        language: str | None = None,
+        replaced_at: str | None = None,
     ) -> Conversation:
         async with self._lock(conversation_id):
             conversation = await self.get(conversation_id)
-            changes = {"status": status, "language": language}
+            changes = {"status": status, "language": language, "replaced_at": replaced_at}
             conversation = replace(
                 conversation, **{k: v for k, v in changes.items() if v is not None}
             )

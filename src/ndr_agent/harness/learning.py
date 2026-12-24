@@ -355,7 +355,7 @@ def post_job_brief(job_summary: str, skill: str, *, existing: str = "") -> str:
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
 
-def _json_in(report: str) -> Any:
+def json_in(report: str) -> Any:
     """The JSON value in a report: the whole text, a fenced block, or the outermost braces."""
     text = report.strip()
     candidates = [text, *_FENCE.findall(text)]
@@ -374,7 +374,7 @@ def _json_in(report: str) -> Any:
 def parse_proposals(report: str) -> builtins.list[Proposal]:
     """The observations in a post-job helper's report (at most `MAX_PROPOSALS`); an unreadable
     report gives none."""
-    value = _json_in(report)
+    value = json_in(report)
     items = value.get("observations") if isinstance(value, dict) else value
     proposals: builtins.list[Proposal] = []
     for item in items if isinstance(items, list) else []:

@@ -18,6 +18,9 @@ from ndr_agent.adapters.conversations import ConversationStore
 from ndr_agent.adapters.tms import RateLimiter, TmsClient
 from ndr_agent.adapters.waker import REMINDERS, InProcessWaker
 from ndr_agent.api import create_app
+from ndr_agent.costs import Costs, GpuTime
+from ndr_agent.harness.events import EventBus
+from ndr_agent.messages import GOODBYE, TOO_LONG, UNAVAILABLE, reminder
 from ndr_agent.rescue import OPENING, Rescue
 from ndr_agent.runtime import open_runtime
 from tests.fake_tms import FakeTms
@@ -94,7 +97,7 @@ def test_stop_opts_out_without_the_model_and_then_stays_silent() -> None:
     tms, model = FakeTms(), _model()
     with _app(model, tms) as client:
         conversation = _start(client)["conversation_id"]
-        assert _say(client, conversation, "STOP") == ["Okay, we will not message you again."]
+        assert _say(client, conversation, "STOP") == [GOODBYE["hi"]]
         assert _say(client, conversation, "hello?") == []
     assert tms.shipments["DLV0001"]["opted_out"] and model.seen == []
 
@@ -104,7 +107,7 @@ def test_a_model_failure_tells_the_customer_and_hands_over() -> None:
     with _app(model, tms) as client:
         conversation = _start(client)["conversation_id"]
         (note,) = _say(client, conversation, "hello")
-        assert "team will follow up" in note
+        assert note == UNAVAILABLE["hi"]
         assert _say(client, conversation, "hello?") == []
 
 
@@ -163,7 +166,27 @@ async def test_one_reminder_and_then_ops() -> None:
         await asyncio.sleep(0)
     messages = await conversations.messages(conversation.id)
     assert (await conversations.get(conversation.id)).status == "human"
-    assert len(messages) == 2 and "still waiting" in messages[1].text
+    assert len(messages) == 2 and messages[1].text == reminder("hi", brand="Plum")
+
+
+@pytest.mark.parametrize("status", ["DELIVERED", "RTO_CONFIRMED"])
+async def test_no_reminder_for_a_finished_shipment(status: str) -> None:
+    tms, store = FakeTms(), InMemoryStore()
+    conversations = ConversationStore(store, secret=b"s")
+    client = TmsClient("k", transport=tms.transport(), limiter=RateLimiter(100))
+    rescue = Rescue(
+        model=_model(),
+        tms=client,
+        conversations=conversations,
+        channel=StoreChannel(conversations),
+        store=store,
+        waker=InProcessWaker(lambda _target, _kind: asyncio.sleep(0), store),
+    )
+    conversation, _ = await rescue.start(await client.ndr("DLV0001"), key="NDR1")
+    tms.shipments["DLV0001"]["status"] = status
+    await rescue.due(conversation.id, "remind")
+    assert (await conversations.get(conversation.id)).status == "closed"
+    assert len(await conversations.messages(conversation.id)) == 1
 
 
 def test_stop_and_the_conversation_survive_a_restart() -> None:
@@ -180,9 +203,7 @@ def test_stop_and_the_conversation_survive_a_restart() -> None:
             model=_model(), store=store, transport=tms.transport(), env=env
         ) as b:
             assert b.waker.pending() == 1
-            assert await b.reply(conversation.id, "STOP") == [
-                "Okay, we will not message you again."
-            ]
+            assert await b.reply(conversation.id, "STOP") == [GOODBYE["hi"]]
         async with open_runtime(
             model=_model(), store=store, transport=tms.transport(), env=env
         ) as c:
@@ -230,10 +251,15 @@ def test_the_cost_route_reports_totals() -> None:
 
 def test_the_timeline_shows_what_happened_to_a_shipment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NDR_OPS_TOKEN", "ops")
-    model = _model(_call("reschedule", date_iso=_tomorrow(), slot="morning"), AIMessage("Booked."))
+    model = _model(
+        AIMessage("Tomorrow morning?"),
+        _call("reschedule", date_iso=_tomorrow(), slot="morning"),
+        AIMessage("Booked."),
+    )
     with _app(model, FakeTms()) as client:
         conversation = _start(client)["conversation_id"]
-        _say(client, conversation, "yes, tomorrow morning")
+        _say(client, conversation, "tomorrow morning")
+        assert _say(client, conversation, "yes") == ["Booked."]
         url = "/api/shipments/DLV0001/timeline"
         assert client.get(url).status_code == 401
         entries = client.get(url, headers={"Authorization": "Bearer ops"}).json()
@@ -268,3 +294,63 @@ def test_the_feed_needs_a_key() -> None:
 
     with pytest.raises(RuntimeError, match="NDR_TMS_KEY"):
         asyncio.run(go())
+
+
+async def test_the_next_turn_sees_the_tool_calls_and_results_of_the_last() -> None:
+    model = _model(
+        AIMessage("Tomorrow morning?"),
+        _call("reschedule", date_iso=_tomorrow(), slot="morning"),
+        AIMessage("Booked."),
+        AIMessage("It is booked already."),
+    )
+    env = {"NDR_PHONE_SECRET": "s"}
+    # Its own TMS key below: the rate limit is shared by everything using one.
+    async with open_runtime(model=model, transport=FakeTms().transport(), env=env) as runtime:
+        ndr = await runtime.rescue_for("history")[1].ndr("DLV0001")
+        conversation, _ = await runtime.start("history", ndr)
+        for text in ("tomorrow morning", "haan"):
+            await runtime.reply(conversation.id, text)
+        assert await runtime.reply(conversation.id, "done?") == ["It is booked already."]
+    seen = [m for m in model.seen[-1] if m.type != "system" and not str(m.id).startswith("today:")]
+    assert [m.type for m in seen] == ["human", "ai"] * 3 + ["tool", "ai", "human"]
+    assert seen[6].text.startswith("DONE")
+    assert [m.text for m in seen].count("Booked.") == 1
+
+
+def test_past_the_message_limit_a_person_takes_over_and_stop_still_works(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("ndr_agent.rescue.MESSAGE_LIMIT", 1)
+    # A request budget of its own: other tests have used up the one for this key.
+    monkeypatch.setattr("ndr_agent.adapters.tms._LIMITERS", {})
+    model, tms = _model(AIMessage("Which day?")), FakeTms()
+    with _app(model, tms) as client:
+        conversation = _start(client)["conversation_id"]
+        assert _say(client, conversation, "hello") == ["Which day?"]
+        assert _say(client, conversation, "hello") == [TOO_LONG["hi"]]
+        assert _say(client, conversation, "hello") == []
+        # The agent is silent after a handover, but the opt-out is still recorded.
+        assert _say(client, conversation, "STOP") == []
+    assert tms.shipments["DLV0001"]["opted_out"] and len(model.seen) == 1
+
+
+def test_gpu_time_is_counted_apart_and_survives_a_restart() -> None:
+    async def scenario() -> None:
+        store = InMemoryStore()
+        first = Costs(
+            EventBus(),
+            store,
+            inr_per_usd=100,
+            gpu=lambda: GpuTime(20, 1000, {"c1": 20}, {"c1": 300}),
+            gpu_usd_per_second=0.001,
+        )
+        spend = first.spend()
+        assert (spend.inr, spend.gpu_inr, spend.gpu_awake_inr) == (0.0, 2.0, 100.0)
+        assert (first.spend("c1").gpu_inr, first.spend("c2").gpu_inr) == (2.0, 0.0)
+        await first.save()
+        second = Costs(EventBus(), store, inr_per_usd=100, gpu_usd_per_second=0.001)
+        await second.load([])
+        assert (second.spend().gpu_inr, second.spend().gpu_awake_inr) == (2.0, 100.0)
+        assert second.spend("c1").gpu_inr == 2.0
+
+    asyncio.run(scenario())

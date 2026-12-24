@@ -1,4 +1,5 @@
-"""The web app: a health check, and the competition's test hooks when `NDR_EVAL_HOOKS=1`.
+"""The web app: a health check, the inbox and chat pages (see `console`), and the competition's
+test hooks when `NDR_EVAL_HOOKS=1`.
 
 Run with `uvicorn ndr_agent.api:create_app --factory`. A caller's TMS key is held in memory only,
 for the conversations it started, and never logged. Where state is kept: see `runtime`.
@@ -18,6 +19,7 @@ from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field
 
 from ndr_agent.adapters.tms import TmsRefused, TmsUnavailable
+from ndr_agent.console import add_routes
 from ndr_agent.costs import Spend
 from ndr_agent.harness.privacy import mask
 from ndr_agent.runtime import Runtime, open_runtime
@@ -78,7 +80,9 @@ def create_app(
         """Totals only: no ids and nothing about a customer."""
         return app.state.runtime.costs.spend()
 
-    if ops_token := os.environ.get("NDR_OPS_TOKEN"):
+    ops_token = os.environ.get("NDR_OPS_TOKEN")
+    add_routes(app, ops_token=ops_token)
+    if ops_token:
 
         @app.get("/api/shipments/{awb}/timeline")
         async def timeline(awb: str, authorization: str = Header("")) -> list[Entry]:
@@ -103,12 +107,17 @@ def create_app(
         if ndr is None:
             raise HTTPException(404, "NO_NDR")
         conversation, texts = await runtime.start(body.tms_api_key, ndr)
+        runtime.wake_masker(conversation.id)
         return Started(conversation_id=conversation.id, messages=[Text(text=t) for t in texts])
 
     @app.post("/api/eval/conversations/{conversation_id}/messages", response_model=Sent)
-    async def message(conversation_id: str, body: Incoming) -> Sent:
+    async def message(
+        conversation_id: str, body: Incoming, idempotency_key: str = Header("", max_length=100)
+    ) -> Sent:
         try:
-            texts = await app.state.runtime.reply(conversation_id, body.text)
+            texts = await app.state.runtime.reply(
+                conversation_id, body.text, message_id=idempotency_key
+            )
         except KeyError:
             raise HTTPException(404, "NO_CONVERSATION") from None
         return Sent(messages=[Text(text=t) for t in texts])

@@ -28,17 +28,20 @@ from ndr_agent.lead import build_lead
 from ndr_agent.learning import OUTCOMES, Learning
 from ndr_agent.redact import Span
 from ndr_agent.stop import is_stop
-from ndr_agent.tools.tms_tools import FINISHED, build_tms_tools
+from ndr_agent.tools.tms_tools import FINISHED, NOT_CONFIRMED, build_tms_tools
 
 _LOGGER = logging.getLogger(__name__)
 
 PENDING = ("ndr", "pending_reminder")
+#: Conversations that had their one reminder.
+REMINDED = ("ndr", "reminded")
 #: The last message `seq` that is already in the lead's history.
 SEEN = ("ndr", "seen")
 #: A customer message's own id, once it is answered.
 RECEIVED = ("ndr", "received")
 REMIND, HAND_OVER = "remind", "hand_over"
-#: Silence before the one reminder, and after it before ops takes over.
+#: Silence before the one reminder, and after it before ops takes over. It counts from our first
+#: message and again from each customer message, until the delivery is settled.
 REMINDER_AFTER = timedelta(hours=1)
 #: Customer messages the agent answers in one conversation, so no one can run up model costs.
 MESSAGE_LIMIT = 30
@@ -189,7 +192,13 @@ class Rescue:
                     await self._conversations.update(conversation_id, status="human")
                     self._note(conversation.awb, "handed_to_ops", "message limit")
                 else:
-                    await self._answer(conversation, rules)
+                    # Set before answering, so a crash halfway does not leave the customer forgotten.
+                    reminded = await self._store.aget(REMINDED, conversation_id) is not None
+                    await self._schedule(conversation_id, HAND_OVER if reminded else REMIND)
+                    settled = await self._answer(conversation, rules)
+                    now = await self._conversations.get(conversation_id)
+                    if settled or now.status != "open":
+                        await self._cancel(conversation_id)
             if message_id:
                 await self._store.aput(RECEIVED, again, {"seq": received.seq})
             return await self._sent_after(conversation_id, received.seq)
@@ -254,6 +263,7 @@ class Rescue:
                 text = messages.reminder(conversation.language, brand=conversation.brand)
                 if await self._channel.send(conversation_id, text):
                     self._note(conversation.awb, "reminder_sent", "")
+                    await self._store.aput(REMINDED, conversation_id, {})
                     await self._schedule(conversation_id, HAND_OVER)
             else:
                 await self._conversations.update(conversation_id, status="human")
@@ -277,7 +287,9 @@ class Rescue:
             self._note(conversation.awb, "tms.optout", "not confirmed")
             _LOGGER.warning("[rescue] TMS opt-out not recorded: %s", type(error).__name__)
 
-    async def _answer(self, conversation: Conversation, rules: BrandRules) -> None:
+    async def _answer(self, conversation: Conversation, rules: BrandRules) -> bool:
+        """Answer the customer. True once a change is saved, now or earlier in the chat, or may have
+        been: a reminder that the parcel is still waiting would then be wrong."""
         try:
             ndr = await self._tms.ndr(conversation.awb) or {}
             notes = ""
@@ -303,7 +315,7 @@ class Rescue:
         except Exception as error:  # noqa: BLE001 - the customer still gets an answer
             _LOGGER.warning("[rescue] turn failed: %s", type(error).__name__)
             await self._hand_over(conversation.id)
-            return
+            return False
         for message in turn:
             # A crashed tool may have written or not, and the customer hears we will check.
             if isinstance(message, ToolMessage) and message.status == "error":
@@ -320,6 +332,12 @@ class Rescue:
         # Our reply is already in the lead's history, so it is not given to it again.
         said = await self._conversations.messages(conversation.id)
         await self._store.aput(SEEN, conversation.id, {"seq": said[-1].seq})
+        return any(
+            isinstance(m, ToolMessage)
+            and m.name in OUTCOMES
+            and (m.status == "error" or m.text.startswith(("DONE", NOT_CONFIRMED)))
+            for m in result["messages"]
+        )
 
     async def _unseen(
         self, conversation_id: str, lead: Any, config: Mapping[str, Any]

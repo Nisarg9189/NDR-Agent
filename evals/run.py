@@ -20,10 +20,10 @@ from typing import Any
 import httpx
 from langsmith import Client, aevaluate
 
+from ndr_agent.changes import IST
 from ndr_agent.lead import DEFAULT_MODEL, gemini
 from ndr_agent.middleware.reply_check import SAFE_REPLIES, promises
 from ndr_agent.runtime import Runtime, open_runtime
-from ndr_agent.tools.tms_tools import IST
 from tests.fake_tms import FakeTms
 
 DATASET = "sample_conversations"

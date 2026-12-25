@@ -7,8 +7,11 @@ import { ago, button, chip, composer, costs, el, every, language, paged, reason 
 import { icon, type Icon } from "./icons";
 import { logo, signInPage } from "./signin";
 import { reports, shipments } from "./tables";
+import { tour } from "./tour";
 
 const TOKEN = "ndr.ops.token";
+/** Set once this browser has seen the guide, which then opens only from its button. */
+const GUIDED = "ndr.ops.guided";
 const FILTERS = [
   ["all", "All"],
   ["open", "Open"],
@@ -157,6 +160,7 @@ function board(root: HTMLElement, token: string): () => void {
     el("div", "menu", signOut("")),
   );
   const topOut = signOut("");
+  const guideButton = button([icon("help"), "Guide"], "guide", () => guideMe());
   const metrics = el("div", "metrics");
   const notice = el("div", "notice");
   notice.setAttribute("role", "status");
@@ -212,7 +216,7 @@ function board(root: HTMLElement, token: string): () => void {
       el(
         "main",
         "main",
-        el("header", "top", el("div", "", title, subtitle), el("div", "top-right", light, bell, team, topOut)),
+        el("header", "top", el("div", "", title, subtitle), el("div", "top-right", light, guideButton, bell, team, topOut)),
         metrics,
         notice,
         live.node,
@@ -222,6 +226,15 @@ function board(root: HTMLElement, token: string): () => void {
       ),
     ),
   );
+
+  const guide = tour(root.firstElementChild as HTMLElement, () => {
+    localStorage.setItem(GUIDED, "yes");
+    guideButton.focus();
+  });
+  function guideMe() {
+    go("queue");
+    if (view === "queue") guide.start(); // brands may have something unsaved
+  }
 
   function picker(name: string, pick: (value: string) => void) {
     const select = el("select", "", new Option(`${name}: All`, ""));
@@ -269,6 +282,7 @@ function board(root: HTMLElement, token: string): () => void {
       draw();
       if (!selected) drawEmpty();
       else if (view === "queue") show(await api.detail(selected));
+      if (!localStorage.getItem(GUIDED) && view === "queue") guide.start();
     } catch (error) {
       failed(error);
     }
@@ -408,6 +422,7 @@ function board(root: HTMLElement, token: string): () => void {
     head.replaceChildren(el("p", "empty", "No conversations yet. Use “New chat”."));
     thread.replaceChildren();
     info.replaceChildren();
+    changes.enable("", false);
     reply.enable(false, "");
   }
 
@@ -528,5 +543,9 @@ function board(root: HTMLElement, token: string): () => void {
   }
 
   draw();
-  return every(4000, refresh);
+  const rest = every(4000, refresh);
+  return () => {
+    rest();
+    guide.stop();
+  };
 }

@@ -47,7 +47,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 .logo .icon { width: 2.5rem; height: 2.5rem; stroke-width: 1.5; }
 .logo b { display: block; font-size: 1.7rem; line-height: 1.15; }
 .logo span { font-size: 1.3rem; font-weight: 600; }
-.nav { display: flex; flex-direction: column; gap: 0.25rem; padding: 2.2rem 0.75rem 1.7rem; }
+.nav { display: flex; flex-direction: column; gap: 0.25rem; margin: 2.2rem 0.75rem 1.7rem; }
 .side button { background: none; border: 0; color: #fff; }
 .side button:hover:not(:disabled) { background: #ffffff14; }
 .nav button { gap: 1.2rem; padding: 0.75rem 1.1rem; font-size: 1.12rem; }
@@ -345,10 +345,11 @@ th:first-child, td:first-child { padding-left: 0; }
   .pitch { display: none; }
   .login-form { padding: 1.8rem 1.5rem 2rem; }
   .side { position: static; height: auto; }
-  .nav { flex-direction: row; flex-wrap: wrap; padding: 1rem 0.75rem; }
+  .nav { flex-direction: row; flex-wrap: wrap; margin: 1rem 0.75rem; }
   .side .photo, .side .out, .tms { display: none; }
   .main, .main:has(> .columns:not([hidden])) { height: auto; padding-inline: 0.8rem; }
-  .top, .filters, .top-right, .head-actions { flex-wrap: wrap; }
+  .top, .filters, .top-right, .head-actions, .live, .live .acts { flex-wrap: wrap; }
+  .live .about { flex: 1 1 100%; }
   .top { margin-bottom: 0.8rem; }
   .filters { gap: 0.7rem; }
   .search { flex: 1 1 100%; }
@@ -361,3 +362,19 @@ th:first-child, td:first-child { padding-left: 0; }
   .info { padding: 0.8rem; }
   .banner { flex-wrap: wrap; padding: 1.2rem; background: linear-gradient(90deg, #0f1830, #1d3258); }
 }
+
+/* The guide: everything but the part it talks about is dimmed by that part's own shadow. */
+.tour { position: fixed; inset: 0; z-index: 50; }
+.tour.alone { background: #0a142aa8; }
+.tour.alone .tour-hole { display: none; }
+.tour-hole { position: fixed; border-radius: 0.7rem; outline: 2px solid var(--blue); box-shadow: 0 0 0 200vmax #0a142aa8; }
+.tour-card { position: fixed; width: min(29rem, calc(100vw - 24px)); max-height: calc(100vh - 24px); overflow: auto;
+  padding: 1.4rem 1.5rem 1.2rem; border-radius: 0.8rem; background: #fff; box-shadow: 0 1rem 2.5rem #0a142a59; font-size: 1.05rem; line-height: 1.45; }
+.tour-card h2 { font-size: 1.35rem; line-height: 1.3; }
+.tour-card p { margin-top: 0.5rem; color: var(--muted); }
+.tour-card dl { display: grid; gap: 0.6rem; margin: 0.9rem 0 0; }
+.tour-card dt { font-weight: 650; }
+.tour-card dd { margin: 0; color: var(--muted); }
+.tour-card footer { display: flex; align-items: center; gap: 0.6rem; margin-top: 1.3rem; }
+.tour-card footer span { margin-right: auto; color: var(--muted); }
+.tour-card .skip { border-color: transparent; color: var(--muted); }

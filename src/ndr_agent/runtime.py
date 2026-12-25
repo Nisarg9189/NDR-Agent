@@ -383,7 +383,7 @@ async def open_runtime(
     if url := env.get("NDR_LLM_URL"):
         names = {"names": first.names} if first else {}
         redact = LlmRedactor(url, backup=redact, key=env.get("NDR_LLM_KEY", ""), **names)
-        redact.warm()
+        redact.start()
     # A store given by a test comes with in-memory history.
     history = database_url if store is None else None
     async with (

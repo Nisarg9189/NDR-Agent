@@ -1,0 +1,76 @@
+# The app online: Postgres, the app, and a tunnel that gives it a public HTTPS address without
+# opening a port on the server. Steps: docs/deploy.md.
+name: ndr-online
+
+x-service: &service
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+# A tunnel shares the app's network. The app trusts the visitor's address only from its own machine,
+# and needs the real one: five wrong passwords lock out one address, not every visitor.
+x-tunnel: &tunnel
+  <<: *service
+  network_mode: service:app
+  depends_on:
+    app: { condition: service_healthy }
+
+services:
+  db:
+    <<: *service
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ndr
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      POSTGRES_DB: ndr
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U ndr]
+      interval: 3s
+      retries: 20
+
+  app:
+    <<: *service
+    build: ..
+    env_file: ../.env
+    environment:
+      DATABASE_URL: postgresql://ndr:${POSTGRES_PASSWORD}@db:5432/ndr
+      NDR_PII_MODEL: /app/models/pii
+      NDR_ADDRESS_MODEL: /app/models/address
+      NDR_NEWMEAN_MODEL: /app/models/newmean
+    # For a check on the server itself; nobody outside can reach it.
+    ports: ["127.0.0.1:${APP_PORT:-8000}:8000"]
+    volumes: [../models:/app/models:ro]
+    depends_on:
+      db: { condition: service_healthy }
+    # Replies being written are finished, and costs are saved.
+    stop_grace_period: 40s
+
+  # With a domain on Cloudflare. In its dashboard the tunnel points to http://localhost:8000.
+  cloudflare:
+    <<: *tunnel
+    profiles: [cloudflare]
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+
+  # Without a domain: a free, fixed https://<name>.<your tailnet>.ts.net address.
+  tailscale:
+    <<: *tunnel
+    profiles: [tailscale]
+    image: tailscale/tailscale:stable
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_HOSTNAME: ${TS_HOSTNAME:-ndr-desk}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/funnel.json
+      TS_USERSPACE: "true"
+    volumes:
+      - tailscale:/var/lib/tailscale
+      - ./tailscale:/config:ro
+
+volumes:
+  db:
+  tailscale:

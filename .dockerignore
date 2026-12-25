@@ -1,0 +1,11 @@
+# Only what the image needs, so that no key, customer data or model gets in.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!config
+!src
+!frontend
+**/node_modules
+**/dist
+**/__pycache__

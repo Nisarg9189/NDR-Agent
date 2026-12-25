@@ -151,6 +151,14 @@ class LlmRedactor:
         self._answered = time.monotonic()
         self._bill(since)
 
+    def start(self) -> None:
+        """Get ready before the app serves. With a backup this does not wait or fail: a model server
+        that is down must not keep the whole app down."""
+        if self._backup is None:
+            self.warm()
+        else:
+            self._start_waking()
+
     def warm(self) -> None:
         """Wait until the model answers, and give it the slow first request, so that no customer
         does. Raise if the server is not there."""

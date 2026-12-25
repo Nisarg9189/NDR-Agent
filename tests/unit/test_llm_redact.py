@@ -263,3 +263,11 @@ def test_only_the_calls_count_as_work_and_not_the_practice_one(monkeypatch):
     redactor("kal bhejna")
     redactor("kal bhejna")  # remembered, so not asked again
     assert (redactor.worked_seconds, redactor.worked_by) == (0.5, {"c1": 0.5})
+
+
+def test_a_server_that_is_down_stops_the_start_only_without_a_backup():
+    with pytest.raises(httpx.HTTPStatusError):
+        _redactor(status=500).start()
+    redactor = _redactor(status=500, backup=lambda _text: [(0, 3, "ADDRESS")])
+    redactor.start()
+    assert redactor("abcdef") == [(0, 3, "ADDRESS")]

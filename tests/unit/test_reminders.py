@@ -10,6 +10,7 @@ from langchain_core.messages import AIMessage
 from langgraph.store.memory import InMemoryStore
 
 from ndr_agent.adapters.waker import REMINDERS
+from ndr_agent.changes import TeamChange
 from ndr_agent.harness.protocols import WakeTarget
 from ndr_agent.messages import reminder
 from ndr_agent.rescue import HAND_OVER, REMIND
@@ -36,12 +37,12 @@ async def _start(runtime: Runtime) -> str:
 
 async def _timers(runtime: Runtime) -> list[str]:
     """What is waiting to happen, as saved."""
-    return [item.value["message"] for item in await runtime._store.asearch(REMINDERS)]
+    return [item.value["message"] for item in await runtime.store.asearch(REMINDERS)]
 
 
 async def _hour_passes(runtime: Runtime, chat: str) -> None:
     """The saved timer goes off."""
-    (item,) = await runtime._store.asearch(REMINDERS)
+    (item,) = await runtime.store.asearch(REMINDERS)
     await runtime.waker.cancel(item.key)
     await runtime._deliver(WakeTarget(chat), item.value["message"])
 
@@ -83,7 +84,7 @@ async def test_no_reminder_once_the_delivery_is_booked() -> None:
 @pytest.mark.parametrize(
     "script",
     [
-        (_call("hand_to_ops", message="A team member will help."), AIMessage("ok")),
+        (_call("hand_to_ops", message="A team member will help.", why="asked"), AIMessage("ok")),
         (ValueError("the model is down"),),
     ],
 )
@@ -93,6 +94,17 @@ async def test_no_reminder_once_the_team_has_the_chat(script: tuple[Any, ...]) -
         await runtime.reply(chat, "I want a person")
         assert (await runtime.conversations.get(chat)).status == "human"
         assert await _timers(runtime) == []
+
+
+async def test_no_reminder_after_an_angry_message_until_they_write_again() -> None:
+    script = (_call("customer_upset"), AIMessage("Sorry."), AIMessage("Which slot?"))
+    async with _open(*script) as runtime:
+        chat = await _start(runtime)
+        await runtime.reply(chat, "useless idiots")
+        assert (await runtime.conversations.get(chat)).status == "open"
+        assert await _timers(runtime) == []
+        await runtime.reply(chat, "fine, send it tomorrow")
+        assert await _timers(runtime) == [REMIND]
 
 
 async def test_no_reminder_after_stop() -> None:
@@ -110,3 +122,17 @@ async def test_a_restart_keeps_the_timer_of_a_half_finished_chat() -> None:
         await runtime.reply(chat, "hello")
     async with _open(store=store) as runtime:
         assert runtime.waker.pending() == 1 and await _timers(runtime) == [REMIND]
+
+
+async def test_a_chat_given_back_to_the_agent_gets_its_reminder_only_if_nothing_is_saved() -> None:
+    async with _open() as runtime:  # no script: the agent has nothing to answer
+        chat = await _start(runtime)
+        await runtime.take_over(chat)
+        assert await _timers(runtime) == []
+        await runtime.hand_back(chat)
+        assert await _timers(runtime) == [REMIND]
+        await runtime.take_over(chat)
+        change = TeamChange(action="reschedule", date=_tomorrow(), slot="evening")
+        assert (await runtime.change(chat, change)).startswith("DONE")
+        await runtime.hand_back(chat)
+        assert await _timers(runtime) == []

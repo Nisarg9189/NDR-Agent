@@ -115,14 +115,39 @@ class Costs:
 
     def spend(self, thread_id: str | None = None) -> Spend:
         """One conversation's, or everything's."""
-        threads = self._threads if thread_id is None else self._threads & {thread_id}
-        totals = [self._meter.summary(t) for t in threads]
-        usd = sum(t.usd for t in totals)
         gpu = self._gpu_before + self._gpu()
         if thread_id is None:
-            worked, awake = gpu.worked, gpu.awake
-        else:
-            worked, awake = gpu.worked_by.get(thread_id, 0.0), gpu.awake_by.get(thread_id, 0.0)
+            return self._spend(self._threads, gpu.worked, gpu.awake)
+        return self._one(thread_id, gpu)
+
+    def each(self, thread_ids: Iterable[str]) -> dict[str, Spend]:
+        """Every one of these conversations', reading the GPU's time once."""
+        gpu = self._gpu_before + self._gpu()
+        return {thread_id: self._one(thread_id, gpu) for thread_id in thread_ids}
+
+    def without(self, thread_ids: Iterable[str]) -> Spend:
+        """Everything's but these conversations'."""
+        left_out = set(thread_ids)
+        gpu = self._gpu_before + self._gpu()
+        worked = gpu.worked - sum(gpu.worked_by.get(t, 0.0) for t in left_out)
+        awake = gpu.awake - sum(gpu.awake_by.get(t, 0.0) for t in left_out)
+        return self._spend(self._threads - left_out, max(0.0, worked), max(0.0, awake))
+
+    async def forget(self, thread_id: str) -> None:
+        self._threads.discard(thread_id)
+        for event in await self._log.read(thread_id):
+            await self._log.delete(event)
+
+    def _one(self, thread_id: str, gpu: GpuTime) -> Spend:
+        return self._spend(
+            self._threads & {thread_id},
+            gpu.worked_by.get(thread_id, 0.0),
+            gpu.awake_by.get(thread_id, 0.0),
+        )
+
+    def _spend(self, threads: set[str], worked: float, awake: float) -> Spend:
+        totals = [self._meter.summary(t) for t in threads]
+        usd = sum(t.usd for t in totals)
         rate = self._gpu_rate * self._inr
         return Spend(
             conversations=len(totals),

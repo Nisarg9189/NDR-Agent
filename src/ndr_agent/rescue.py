@@ -22,13 +22,14 @@ from ndr_agent.adapters.channel import Channel
 from ndr_agent.adapters.conversations import Conversation, ConversationStore
 from ndr_agent.adapters.tms import LIVE_RESERVE, TmsClient, TmsError
 from ndr_agent.brands import BrandRules, Brands
+from ndr_agent.changes import FINISHED, NOT_CONFIRMED, RETURNED, ShipmentChanges, TeamChange
 from ndr_agent.harness import events as ev
 from ndr_agent.harness.protocols import Waker, WakeTarget
 from ndr_agent.lead import build_lead
 from ndr_agent.learning import OUTCOMES, Learning
 from ndr_agent.redact import Span
 from ndr_agent.stop import is_stop
-from ndr_agent.tools.tms_tools import FINISHED, NOT_CONFIRMED, build_tms_tools
+from ndr_agent.tools.tms_tools import build_tms_tools
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,8 +48,25 @@ REMINDER_AFTER = timedelta(hours=1)
 DETAILS_FOR = timedelta(minutes=30)
 #: Customer messages the agent answers in one conversation, so no one can run up model costs.
 MESSAGE_LIMIT = 30
-#: Stands for the failed delivery, so the history the model reads starts with a user turn.
-OPENING = "(The courier reported a failed delivery. Open the conversation.)"
+
+TEAM_DID = """
+## Done by our team in this chat
+
+A person had this chat for a while and already saved this in the TMS; the last line of a kind counts.
+Do not do it again, and tell the customer about it if they ask. That person is done and gave the
+chat back to you: do not say that our team will talk to them or contact them, unless you call
+hand_to_ops now.
+
+{did}"""
+#: Without it the agent went on to offer what the first message lists.
+TEAM_RETURNED = """
+The parcel is going back to the seller, and that cannot be changed here. This comes before your aim
+and the options in the first message: do not offer or ask about a new delivery, an address or online
+payment. Whatever they ask, answer it in a sentence and say that the parcel is going back. If the
+order is cash on delivery, there is nothing to pay. Call hand_to_ops only
+if they ask for the parcel or a delivery after all, or about money they already paid. A price, a
+date, a number from the first message or any other question is not that: answer it yourself.
+"""
 
 
 class Rescue:
@@ -84,7 +102,10 @@ class Rescue:
         self._store = store
         self._waker = waker
         self._clock = clock
-        self._tools = build_tms_tools(tms, conversations, channel, clock=clock, note=note)
+        self._changes = ShipmentChanges(tms, clock=clock, note=note)
+        self._tools = build_tms_tools(
+            tms, conversations, channel, clock=clock, note=note, changes=self._changes
+        )
         self._locks: dict[str, asyncio.Lock] = {}
         #: Each shipment's NDR and when it goes stale. In memory only: it holds the phone number.
         self._details: dict[str, tuple[datetime, Mapping[str, Any]]] = {}
@@ -92,15 +113,16 @@ class Rescue:
         self._latest: dict[str, tuple[str, asyncio.Task[list[str]]]] = {}
 
     async def start(
-        self, ndr: Mapping[str, Any], *, key: str | None = None
+        self, ndr: Mapping[str, Any], *, key: str | None = None, demo: bool = False
     ) -> tuple[Conversation, list[str]]:
         """Open a conversation for an NDR and send the first message. A shipment has one active
         conversation: a repeated start returns it, and a newer one closes it."""
         customer = ndr.get("customer") or {}
         rules = await self._brands.rules(str(ndr.get("brand") or ""))
-        language, guessed = messages.language_of(ndr)
+        on_record = messages.on_record(ndr)
+        language = on_record or messages.DEFAULT
         if language not in rules.languages:
-            language, guessed = rules.fallback, False
+            language = rules.fallback
         awb, ndr_id = str(ndr["awb"]), str(ndr.get("ndr_id") or "")
         self._remember(awb, ndr)
         async with self._lock(f"awb:{awb}"):
@@ -116,19 +138,29 @@ class Rescue:
                     language=language,
                     key=key,
                     ndr_id=ndr_id,
+                    demo=demo,
+                    follows=on_record is None,
                 )
         async with self._lock(conversation.id):
             if not await self._conversations.messages(conversation.id):
+                remark = str(ndr.get("courier_remark") or "")
                 text = messages.first(
                     conversation.language,
                     brand=conversation.brand,
                     reason_code=conversation.reason_code,
-                    guessed=guessed,
+                    remark=remark,
+                    options=messages.offers(
+                        conversation.reason_code,
+                        rules.actions,
+                        cash=str(ndr.get("payment_mode") or "").upper() == "COD",
+                        remark=remark,
+                    ),
                     languages=rules.languages,
                 )
                 if await self._channel.send(conversation.id, text):
                     self._note(conversation.awb, "customer_contacted", conversation.reason_code)
-                    await self._schedule(conversation.id, REMIND)
+                    if not demo:
+                        await self._schedule(conversation.id, REMIND)
             return conversation, await self._sent_after(conversation.id, 0)
 
     async def _reuse_or_close(self, awb: str, ndr_id: str) -> Conversation | None:
@@ -141,7 +173,8 @@ class Rescue:
             if old_ndr == ndr_id:
                 said = await self._conversations.messages(old.id)
                 # Nobody has answered yet, so this is the same start sent again.
-                if old.status == "open" and not any(m.sender == "customer" for m in said):
+                unanswered = not any(m.sender == "customer" for m in said)
+                if old.status == "open" and unanswered and not old.demo:
                     return old
             elif old.status == "human":
                 return old  # the delivery failed again while the team is already talking to them
@@ -181,32 +214,39 @@ class Rescue:
             await self._cancel(conversation_id)
             if await self._conversations.is_opted_out(conversation_id):
                 return []
-            # From here on our own messages follow the language they write in.
-            language = messages.written_in(text)
             rules = await self._brands.rules(conversation.brand)
+            # For our own messages in this turn; the model judges the language better, below.
+            language = messages.written_in(text) if conversation.follows else None
             if language in rules.languages and language != conversation.language:
                 conversation = await self._conversations.update(conversation_id, language=language)
             if is_stop(text):
                 await self._stop(conversation)
             elif conversation.status == "open":
-                if await self._over_limit(conversation_id):
-                    await self._channel.send(
-                        conversation_id,
-                        messages.in_language(messages.TOO_LONG, conversation.language),
-                    )
-                    await self._conversations.update(conversation_id, status="human")
-                    self._note(conversation.awb, "handed_to_ops", "message limit")
-                else:
-                    # Set before answering, so a crash halfway does not leave the customer forgotten.
-                    reminded = await self._store.aget(REMINDED, conversation_id) is not None
-                    await self._schedule(conversation_id, HAND_OVER if reminded else REMIND)
-                    settled = await self._answer(conversation, rules)
-                    now = await self._conversations.get(conversation_id)
-                    if settled or now.status != "open":
-                        await self._cancel(conversation_id)
+                await self._respond(conversation, rules)
             if message_id:
                 await self._store.aput(RECEIVED, again, {"seq": received.seq})
             return await self._sent_after(conversation_id, received.seq)
+
+    async def _respond(self, conversation: Conversation, rules: BrandRules) -> None:
+        """The agent's turn, with the reminder that follows if the customer goes silent."""
+        if await self._over_limit(conversation.id):
+            await self._channel.send(
+                conversation.id, messages.in_language(messages.TOO_LONG, conversation.language)
+            )
+            await self._conversations.update(conversation.id, status="human")
+            self._note(conversation.awb, "handed_to_ops", "message limit")
+            return
+        # Set before answering, so a crash halfway does not leave the customer forgotten.
+        await self._remind_later(conversation)
+        settled = await self._answer(conversation, rules)
+        now = await self._conversations.get(conversation.id)
+        if settled or now.status != "open":
+            await self._cancel(conversation.id)
+
+    async def _remind_later(self, conversation: Conversation) -> None:
+        if not conversation.demo:
+            reminded = await self._store.aget(REMINDED, conversation.id) is not None
+            await self._schedule(conversation.id, HAND_OVER if reminded else REMIND)
 
     async def _answers_to(self, conversation_id: str, seq: int) -> list[str]:
         """What we said after one customer message and before their next."""
@@ -231,6 +271,41 @@ class Rescue:
             await self._cancel(conversation_id)
             await self._conversations.update(conversation_id, status="human")
             self._note(conversation.awb, "handed_to_ops", "taken over in the console")
+
+    async def change(self, conversation_id: str, change: TeamChange) -> str:
+        """A person changes the shipment, once they have the chat, and the customer is told.
+        The result as a tool gives it."""
+        async with self._lock(conversation_id):
+            conversation = await self._conversations.get(conversation_id)
+            if conversation.status != "human":
+                raise PermissionError(conversation_id)
+            result = await self._changes.by_team(conversation.awb, change)
+            self._details.pop(conversation.awb, None)  # the city or payment may have changed
+            if result.startswith("DONE: "):
+                did = f"{conversation.team_did}- {result.removeprefix('DONE: ')}\n"
+                await self._conversations.update(conversation_id, team_did=did)
+                told = messages.by_team(
+                    conversation.language, change.action, date_iso=change.date, slot=change.slot
+                )
+                await self._channel.send(conversation_id, told, sender="ops")
+            return result
+
+    async def hand_back(self, conversation_id: str, *, settled: bool) -> bool:
+        """The agent answers from here on, first of all a message nobody has answered. `settled`: a
+        change is saved, so no reminder. False if the customer used up the agent's messages."""
+        async with self._lock(conversation_id):
+            conversation = await self._conversations.get(conversation_id)
+            if conversation.status != "human":
+                return True
+            if await self._over_limit(conversation_id):
+                return False
+            conversation = await self._conversations.update(conversation_id, status="open")
+            self._note(conversation.awb, "handed_to_agent", "")
+            if (await self._conversations.messages(conversation_id))[-1].sender == "customer":
+                await self._respond(conversation, await self._brands.rules(conversation.brand))
+            elif not settled:
+                await self._remind_later(conversation)
+            return True
 
     async def close(self, conversation_id: str) -> None:
         """The team is done with it: no more agent replies or reminders."""
@@ -303,13 +378,17 @@ class Rescue:
             _LOGGER.warning("[rescue] TMS opt-out not recorded: %s", type(error).__name__)
 
     async def _answer(self, conversation: Conversation, rules: BrandRules) -> bool:
-        """Answer the customer. True once a change is saved, now or earlier in the chat, or may have
-        been: a reminder that the parcel is still waiting would then be wrong."""
+        """Answer the customer. True if they should get no reminder: a change is saved, now or
+        earlier in the chat, or may have been, or this message was an angry one."""
         try:
             ndr = await self._ndr(conversation.awb)
             notes = ""
             if self._learning:
                 notes = await self._learning.prompt(conversation.reason_code)
+            if conversation.team_did:
+                notes += TEAM_DID.format(did=conversation.team_did)
+                if RETURNED in conversation.team_did:
+                    notes += TEAM_RETURNED
             lead = build_lead(
                 self._model,
                 self._tools,
@@ -319,6 +398,8 @@ class Rescue:
                 redact=self._redact,
                 notes=notes,
                 rules=rules,
+                language=conversation.language,
+                follows=conversation.follows,
                 checkpointer=self._checkpointer,
             )
             config = {"configurable": {"thread_id": conversation.id}}
@@ -343,12 +424,27 @@ class Rescue:
             await self._hand_over(conversation.id)
         elif answer:
             await self._channel.send(conversation.id, answer)
+            # They asked for another language and the model gave it: from here on it is the chat's.
+            # With one on record, an answer that drifts without being asked changes nothing.
+            asked = any(
+                isinstance(m, HumanMessage) and messages.names_a_language(m.text) for m in new
+            )
+            # Roman letters that show no language, such as "Which day?", are English.
+            language = messages.written_in(answer) or (messages.DEFAULT if asked else None)
+            if (asked or conversation.follows) and language in rules.languages:
+                await self._conversations.update(
+                    conversation.id, language=language, follows=conversation.follows and not asked
+                )
             await self._review(conversation, turn)
         else:
             await self._hand_over(conversation.id)
         # Our reply is already in the lead's history, so it is not given to it again.
         said = await self._conversations.messages(conversation.id)
         await self._store.aput(SEEN, conversation.id, {"seq": said[-1].seq})
+        # An upset customer was offered a person: a reminder would only upset them more.
+        upset = any(isinstance(m, ToolMessage) and m.name == "customer_upset" for m in turn)
+        if upset or conversation.team_did:
+            return True
         return any(
             isinstance(m, ToolMessage)
             and m.name in OUTCOMES
@@ -379,7 +475,7 @@ class Rescue:
             item = await self._store.aget(SEEN, conversation_id)
             seen = item.value["seq"] if item else 0
         else:
-            new.append(HumanMessage(OPENING, id=f"{conversation_id}:0"))
+            new.append(HumanMessage(messages.OPENING, id=f"{conversation_id}:0"))
         for message in await self._conversations.messages(conversation_id, after=seen):
             kind = HumanMessage if message.sender == "customer" else AIMessage
             new.append(kind(message.text, id=f"{conversation_id}:{message.seq}"))
@@ -387,7 +483,7 @@ class Rescue:
 
     async def _review(self, conversation: Conversation, turn: list[Any]) -> None:
         """Start the background review if this turn got something done. It does not wait."""
-        if not self._learning:
+        if not self._learning or conversation.demo:
             return
         done = [
             m.name
@@ -428,6 +524,12 @@ class Rescue:
         if item is not None:
             await self._waker.cancel(item.value["id"])
             await self._store.adelete(PENDING, conversation_id)
+
+    async def forget(self, conversation_id: str) -> None:
+        """Drop what is kept beside the conversation, once it is deleted."""
+        await self._cancel(conversation_id)
+        for namespace in (SEEN, REMINDED):
+            await self._store.adelete(namespace, conversation_id)
 
     def _lock(self, conversation_id: str) -> asyncio.Lock:
         return self._locks.setdefault(conversation_id, asyncio.Lock())

@@ -11,17 +11,17 @@ from langchain_core.messages import AIMessage
 
 from ndr_agent.adapters.conversations import Message
 from ndr_agent.api import create_app
-from ndr_agent.console import _cost_state, _unsaved
+from ndr_agent.console import _expects_cost, _unsaved
+from ndr_agent.rescue import TEAM_RETURNED
 from tests.fake_tms import FakeTms
+from tests.team import TEAM, TeamClient, set_sign_in
 from tests.unit.test_api import _call, _model, _tomorrow
-
-TEAM = {"Authorization": "Bearer team-test"}
 
 
 def _client(monkeypatch: pytest.MonkeyPatch, *script: Any) -> TestClient:
-    monkeypatch.setenv("NDR_OPS_TOKEN", "team-test")
+    set_sign_in(monkeypatch)
     monkeypatch.setenv("NDR_TMS_KEY", "console")
-    return TestClient(create_app(model=_model(*script), transport=FakeTms().transport()))
+    return TeamClient(create_app(model=_model(*script), transport=FakeTms().transport()))
 
 
 def test_the_inbox_needs_the_token(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,11 +117,10 @@ def test_a_free_chat_is_not_mistaken_for_one_whose_cost_was_lost() -> None:
         return [Message(seq=i, sender=s, text=t, at="") for i, (s, t) in enumerate(lines, 1)]  # type: ignore[arg-type]
 
     opening = ("agent", "Hello")
-    assert _cost_state(said(opening), 0) == "none"
-    assert _cost_state(said(opening, ("customer", "STOP"), ("agent", "Okay")), 0) == "none"
+    assert not _expects_cost(said(opening))
+    assert not _expects_cost(said(opening, ("customer", "STOP"), ("agent", "Okay")))
     answered = said(opening, ("customer", "kal"), ("agent", "Booked"))
-    assert _cost_state(answered, 0) == "missing"
-    assert _cost_state(answered, 1) == "recorded"
+    assert _expects_cost(answered)
 
 
 def test_an_unconfirmed_change_needs_a_person_until_it_is_saved() -> None:
@@ -155,3 +154,66 @@ def test_only_someone_about_to_write_wakes_the_masker(monkeypatch: pytest.Monkey
         client.post(f"/api/ops/conversations/{chat}/close", headers=TEAM)
         client.post(f"/api/chat/{chat}/open")
         assert len(woken) == 3
+
+
+def _taken_over(client: TestClient) -> tuple[str, str]:
+    row = client.post("/api/ops/demo", headers=TEAM).json()
+    url = f"/api/ops/conversations/{row['id']}"
+    return row["id"], url
+
+
+def test_the_team_changes_the_delivery_after_taking_over(monkeypatch: pytest.MonkeyPatch) -> None:
+    booking = {"action": "reschedule", "date": _tomorrow(), "slot": "evening"}
+    with _client(monkeypatch) as client:  # no script: a model call would fail the test
+        _id, url = _taken_over(client)
+        assert client.post(f"{url}/change", json=booking).status_code == 401
+        early = client.post(f"{url}/change", json=booking, headers=TEAM)
+        assert (early.status_code, early.json()["detail"]) == (409, "TAKE_OVER_FIRST")
+        client.post(f"{url}/takeover", headers=TEAM)
+        for bad in ({"action": "reschedule"}, {"action": "refund"}, {"action": "landmark"}):
+            assert client.post(f"{url}/change", json=bad, headers=TEAM).status_code == 422
+        late = client.post(f"{url}/change", json=booking | {"date": "2020-01-01"}, headers=TEAM)
+        assert late.status_code == 422 and late.json()["detail"].startswith("Offer a day from")
+        done = client.post(f"{url}/change", json=booking, headers=TEAM).json()
+        assert done["conversation"]["outcome"] == "booked"
+        assert done["actions"][-1]["action"] == "tms.reattempt"
+        assert done["actions"][-1]["detail"].startswith("DONE by our team")
+        told = done["messages"][-1]
+        date = "-".join(reversed(_tomorrow().split("-")))
+        assert told["sender"] == "ops" and date in told["text"]
+        address = {"action": "address", "line1": "Flat 2, MG Road", "city": "Pune"}
+        assert client.post(
+            f"{url}/change", json=address | {"pincode": "411001"}, headers=TEAM
+        ).is_success
+
+
+def test_the_agent_goes_on_after_the_team(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _client(monkeypatch, AIMessage("It comes tomorrow evening.")) as client:
+        chat, url = _taken_over(client)
+        client.post(f"{url}/takeover", headers=TEAM)
+        booking = {"action": "reschedule", "date": _tomorrow(), "slot": "evening"}
+        client.post(f"{url}/change", json=booking, headers=TEAM)
+        client.post(f"{url}/messages", json={"text": "Booked for you"}, headers=TEAM)
+        client.post(f"/api/chat/{chat}/messages", json={"text": "when does it come?"})
+        back = client.post(f"{url}/hand-back", headers=TEAM).json()
+        # A message that waited is answered at once, knowing what the team did.
+        assert back["messages"][-1]["text"] == "It comes tomorrow evening."
+        assert back["conversation"]["status"] == "open"
+        assert "handed_to_agent" in [a["action"] for a in back["actions"]]
+        model = client.app.state.runtime._model  # type: ignore[attr-defined]
+        assert f"delivery booked for {_tomorrow()} in the evening" in model.seen[0][0].text
+
+
+def test_after_a_return_by_the_team_the_agent_is_told_to_offer_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _client(monkeypatch, AIMessage("It is going back.")) as client:
+        chat, url = _taken_over(client)
+        client.post(f"{url}/takeover", headers=TEAM)
+        done = client.post(f"{url}/change", json={"action": "return"}, headers=TEAM).json()
+        assert done["conversation"]["outcome"] == "returned"
+        assert done["messages"][-1]["sender"] == "ops"  # the customer hears of it
+        client.post(f"{url}/hand-back", headers=TEAM)
+        client.post(f"/api/chat/{chat}/messages", json={"text": "kitna hua"})
+        model = client.app.state.runtime._model  # type: ignore[attr-defined]
+        assert TEAM_RETURNED in model.seen[0][0].text

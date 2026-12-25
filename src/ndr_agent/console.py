@@ -1,6 +1,7 @@
 """The web routes for the ops console and the customer's chat, and the two built apps.
 
-`/api/ops/*` needs `Authorization: Bearer $NDR_OPS_TOKEN` and exists only when that is set.
+`/api/ops/*` exists only when `NDR_OPS_EMAIL` and `NDR_OPS_PASSWORD` are set. `sign-in` swaps those
+for a pass, and the rest needs `Authorization: Bearer <pass>` (see `signin`).
 `/api/chat/{id}` needs no token: the conversation's long random id is the customer's link, and it
 shows only that conversation. Neither returns a phone number or an address field; message text is
 what was said.
@@ -10,21 +11,24 @@ from __future__ import annotations
 
 import asyncio
 import os
-import secrets
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ndr_agent.adapters.conversations import Conversation, Message
 from ndr_agent.adapters.tms import TmsError
 from ndr_agent.brands import BrandRules, BrandSettings
+from ndr_agent.changes import NOT_CONFIRMED, TeamChange
 from ndr_agent.costs import Spend
+from ndr_agent.demo import DemoStatus
 from ndr_agent.harness.privacy import mask_text
 from ndr_agent.rescue import MESSAGE_LIMIT
+from ndr_agent.signin import SignIn, TooManyTries
 from ndr_agent.stop import is_stop
 
 #: The two apps, each built on its own and served at `/app/<name>/`.
@@ -33,8 +37,18 @@ APPS = ("chat", "ops")
 #: A successful TMS write, by the action it was for.
 _BOOKED = frozenset({"tms.reattempt", "tms.address", "tms.payment-mode"})
 _RETURNED = "tms.rto"
+READS_AT_ONCE = 20
 
 State = Literal["waiting", "replied", "needs_person", "booked", "returned", "stopped", "closed"]
+
+
+class Credentials(BaseModel):
+    email: str = Field(max_length=200)
+    password: str = Field(max_length=200)
+
+
+class Pass(BaseModel):
+    token: str
 
 
 class Words(BaseModel):
@@ -69,6 +83,9 @@ class Row(BaseModel):
     #: "none": no model was needed, as for STOP. "missing": it answered, but no usage was saved.
     cost_state: Literal["recorded", "none", "missing"] = "recorded"
     customer_messages: int = 0
+    #: Part of the live demo, which the metrics leave out; `scripted` if no person plays the customer.
+    demo: bool = False
+    scripted: bool = False
 
 
 class Metrics(BaseModel):
@@ -85,8 +102,18 @@ class Metrics(BaseModel):
     cost_per_rescue_inr: float | None
 
 
+class DemoView(DemoStatus):
+    """What the demo is doing, and what it has done since the last reset."""
+
+    contacted: int = 0
+    replied: int = 0
+    saved: int = 0
+    cost_inr: float = 0.0
+
+
 class Inbox(BaseModel):
     metrics: Metrics
+    demo: DemoView
     conversations: list[Row]
     tms_online: bool | None
     tms_checked_at: float | None
@@ -127,13 +154,10 @@ def _line(message: Message) -> Line:
     return Line(seq=message.seq, sender=message.sender, text=message.text, at=message.at)
 
 
-async def _summary(runtime: Any, conversation: Conversation) -> tuple[Row, list[Message], list]:
+async def _read(runtime: Any, conversation: Conversation) -> tuple[Row, list[Message], list]:
     messages = await runtime.conversations.messages(conversation.id)
     started = datetime.fromisoformat(conversation.created_at).timestamp()
-    # The timeline belongs to the shipment: leave a later conversation's part to that one.
-    replaced = conversation.replaced_at
-    ended = datetime.fromisoformat(replaced).timestamp() if replaced else float("inf")
-    events = [e for e in await runtime.timeline.read(conversation.awb) if started <= e.at < ended]
+    events = await runtime.timeline.of(conversation)
     state: State = "replied" if any(m.sender == "customer" for m in messages) else "waiting"
     outcome: Literal["booked", "returned"] | None = None
     resolved_after = None
@@ -164,12 +188,62 @@ async def _summary(runtime: Any, conversation: Conversation) -> tuple[Row, list[
         handoff="change not confirmed"
         if unsaved
         else (handoffs[-1] if handoffs and state == "needs_person" else ""),
-        cost_inr=(spent := runtime.costs.spend(conversation.id)).inr,
-        gpu_inr=spent.gpu_inr,
-        cost_state=_cost_state(messages, spent.calls),
         customer_messages=sum(m.sender == "customer" for m in messages),
+        demo=conversation.demo,
+        scripted=conversation.scripted,
     )
     return row, messages, events
+
+
+async def _summary(runtime: Any, conversation: Conversation) -> tuple[Row, list[Message], list]:
+    row, messages, events = await _read(runtime, conversation)
+    spent = runtime.costs.spend(conversation.id)
+    return _with_cost(row, spent, _expects_cost(messages)), messages, events
+
+
+def _with_cost(row: Row, spent: Spend, expected: bool) -> Row:
+    state = "recorded" if spent.calls else "missing" if expected else "none"
+    return row.model_copy(
+        update={"cost_inr": spent.inr, "gpu_inr": spent.gpu_inr, "cost_state": state}
+    )
+
+
+class _Summaries:
+    """Every conversation's row, read again only when it changed: the console asks every few
+    seconds and there can be thousands. One process writes the store, so its counters are enough."""
+
+    def __init__(self) -> None:
+        self._kept: dict[str, tuple[Any, Row, bool, bool]] = {}
+
+    async def all(self, runtime: Any) -> list[tuple[Row, bool]]:
+        """Each row, and whether the customer was sent anything."""
+        conversations = await runtime.conversations.all()
+        await runtime.bus.drain()
+        gate = asyncio.Semaphore(READS_AT_ONCE)
+
+        async def one(c: Conversation) -> tuple[Any, Row, bool, bool]:
+            # Taken before reading, so a change made meanwhile is picked up the next time.
+            version = (runtime.conversations.version(c.id), runtime.timeline.version(c.awb))
+            kept = self._kept.get(c.id)
+            if kept and kept[0] == version:
+                return kept
+            async with gate:
+                row, messages, _events = await _read(runtime, c)
+            sent = any(m.sender == "agent" for m in messages)
+            return version, row, sent, _expects_cost(messages)
+
+        read = await asyncio.gather(*(one(c) for c in conversations))
+        self._kept = {c.id: kept for c, kept in zip(conversations, read, strict=True)}
+        spent = runtime.costs.each(self._kept)
+        return [(_with_cost(row, spent[row.id], expected), sent) for _, row, sent, expected in read]
+
+
+def _for_people(result: str) -> str:
+    """Why a change was not saved, without what follows for the model."""
+    if result == NOT_CONFIRMED:
+        return "The TMS has not confirmed this change. Check the shipment before you try again."
+    why = result.partition(": ")[2].partition(". ")[0].rstrip(".")
+    return f"{why[:1].upper()}{why[1:]}."
 
 
 def _unsaved(events: list) -> bool:
@@ -180,16 +254,15 @@ def _unsaved(events: list) -> bool:
     )
 
 
-def _cost_state(messages: list[Message], calls: int) -> Literal["recorded", "none", "missing"]:
-    if calls:
-        return "recorded"
+def _expects_cost(messages: list[Message]) -> bool:
+    """Whether the agent answered something that takes a model."""
     asked = False
     for message in messages:
         if message.sender == "customer":
             asked = not is_stop(message.text)
         elif message.sender == "agent" and asked:
-            return "missing"
-    return "none"
+            return True
+    return False
 
 
 def _metrics(rows: list[Row], contacted: int, spent: Spend) -> Metrics:
@@ -209,7 +282,19 @@ def _metrics(rows: list[Row], contacted: int, spent: Spend) -> Metrics:
     )
 
 
-def add_routes(app: FastAPI, *, ops_token: str | None = None) -> None:
+def team_only(app: FastAPI, signin: SignIn) -> Callable[..., Awaitable[str]]:
+    """Lets a request with a valid pass through, and returns the pass."""
+
+    async def team(authorization: str = Header("")) -> str:
+        given = authorization.removeprefix("Bearer ")
+        if not await signin.allows(app.state.runtime.store, given):
+            raise HTTPException(401, "UNAUTHORIZED")
+        return given
+
+    return team
+
+
+def add_routes(app: FastAPI, *, signin: SignIn | None = None) -> None:
     async def conversation_of(conversation_id: str) -> Conversation:
         try:
             return await app.state.runtime.conversations.get(conversation_id)
@@ -249,20 +334,36 @@ def add_routes(app: FastAPI, *, ops_token: str | None = None) -> None:
             raise HTTPException(409, "NOT_SERVED") from None
         return await chat_view(conversation_id)
 
-    if ops_token:
-        _add_ops_routes(app, ops_token, conversation_of)
+    if signin:
+        _add_ops_routes(app, signin, conversation_of)
 
     for name in APPS:
         if (pages := FRONTEND / name / "dist").is_dir():
             app.mount(f"/app/{name}", StaticFiles(directory=pages, html=True), name=name)
 
 
-def _add_ops_routes(app: FastAPI, token: str, conversation_of: Any) -> None:
-    async def team(authorization: str = Header("")) -> None:
-        if not secrets.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
-            raise HTTPException(401, "UNAUTHORIZED")
-
+def _add_ops_routes(app: FastAPI, signin: SignIn, conversation_of: Any) -> None:
+    team = team_only(app, signin)
     guard = [Depends(team)]
+
+    @app.post("/api/ops/sign-in")
+    async def sign_in(body: Credentials, request: Request) -> Pass:
+        address = request.client.host if request.client else ""
+        try:
+            given = await signin.enter(
+                app.state.runtime.store, body.email, body.password, address=address
+            )
+        except TooManyTries:
+            raise HTTPException(429, "TOO_MANY_TRIES") from None
+        if given is None:
+            raise HTTPException(401, "WRONG_SIGN_IN")
+        return Pass(token=given)
+
+    @app.post("/api/ops/sign-out", status_code=204)
+    async def sign_out(given: str = Depends(team)) -> None:
+        await signin.leave(app.state.runtime.store, given)
+
+    summaries = _Summaries()
 
     async def detail(conversation_id: str) -> Detail:
         conversation = await conversation_of(conversation_id)
@@ -276,14 +377,24 @@ def _add_ops_routes(app: FastAPI, token: str, conversation_of: Any) -> None:
     @app.get("/api/ops/conversations", dependencies=guard)
     async def inbox() -> Inbox:
         runtime = app.state.runtime
-        summaries = await asyncio.gather(
-            *(_summary(runtime, c) for c in await runtime.conversations.all())
-        )
-        contacted = sum(any(m.sender == "agent" for m in messages) for _, messages, _ in summaries)
-        rows = sorted((row for row, _, _ in summaries), key=lambda r: r.updated_at, reverse=True)
+        read = await summaries.all(runtime)
+        rows = sorted((row for row, _ in read), key=lambda r: r.updated_at, reverse=True)
         rows.sort(key=lambda r: r.state != "needs_person")
+        demo = [r for r in rows if r.demo]
+        contacted = sum(sent for row, sent in read if not row.demo)
         return Inbox(
-            metrics=_metrics(rows, contacted, runtime.costs.spend()),
+            metrics=_metrics(
+                [r for r in rows if not r.demo],
+                contacted,
+                runtime.costs.without(r.id for r in demo),
+            ),
+            demo=DemoView(
+                **runtime.demo.status.model_dump(),
+                contacted=sum(sent for row, sent in read if row.demo),
+                replied=sum(r.customer_messages > 0 for r in demo),
+                saved=sum(r.outcome is not None for r in demo),
+                cost_inr=round(sum(r.cost_inr for r in demo), 2),
+            ),
             conversations=rows,
             tms_online=runtime.tms_online(),
             tms_checked_at=runtime.tms_checked_at(),
@@ -297,6 +408,31 @@ def _add_ops_routes(app: FastAPI, token: str, conversation_of: Any) -> None:
     async def take_over(conversation_id: str) -> Detail:
         await conversation_of(conversation_id)
         await app.state.runtime.take_over(conversation_id)
+        return await detail(conversation_id)
+
+    @app.post("/api/ops/conversations/{conversation_id}/hand-back", dependencies=guard)
+    async def hand_back(conversation_id: str) -> Detail:
+        """The agent goes on, and first answers a message that is still waiting."""
+        await conversation_of(conversation_id)
+        try:
+            if not await app.state.runtime.hand_back(conversation_id):
+                raise HTTPException(409, "MESSAGE_LIMIT")
+        except KeyError:
+            raise HTTPException(409, "NOT_SERVED") from None
+        return await detail(conversation_id)
+
+    @app.post("/api/ops/conversations/{conversation_id}/change", dependencies=guard)
+    async def change(conversation_id: str, body: TeamChange) -> Detail:
+        """A change by a person. What went wrong is given in words for them to read."""
+        await conversation_of(conversation_id)
+        try:
+            result = await app.state.runtime.change(conversation_id, body)
+        except PermissionError:
+            raise HTTPException(409, "TAKE_OVER_FIRST") from None
+        except KeyError:
+            raise HTTPException(409, "NOT_SERVED") from None
+        if not result.startswith("DONE"):
+            raise HTTPException(422, _for_people(result))
         return await detail(conversation_id)
 
     @app.post("/api/ops/conversations/{conversation_id}/close", dependencies=guard)
@@ -354,6 +490,22 @@ def _add_ops_routes(app: FastAPI, token: str, conversation_of: Any) -> None:
     async def opened() -> None:
         """The console was opened, so someone may try a chat."""
         app.state.runtime.wake_masker()
+
+    @app.post("/api/ops/live-demo/{action}", dependencies=guard, status_code=202)
+    async def live_demo(action: Literal["poll", "stop", "play", "reset"]) -> DemoStatus:
+        """Each runs in the background; `/api/ops/conversations` shows how far it is."""
+        demo = app.state.runtime.demo
+        if not demo.status.available:
+            raise HTTPException(409, "NO_TMS_KEY")
+        if action == "stop":
+            await demo.stop()
+        elif action == "play":
+            demo.play()
+        elif action == "reset":
+            demo.reset()
+        else:
+            demo.poll()
+        return demo.status
 
     @app.post("/api/ops/demo", dependencies=guard)
     async def demo() -> Row:

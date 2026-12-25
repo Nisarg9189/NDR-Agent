@@ -20,10 +20,11 @@ from ndr_agent.adapters.waker import REMINDERS, InProcessWaker
 from ndr_agent.api import create_app
 from ndr_agent.costs import Costs, GpuTime
 from ndr_agent.harness.events import EventBus
-from ndr_agent.messages import GOODBYE, TOO_LONG, UNAVAILABLE, reminder
-from ndr_agent.rescue import OPENING, Rescue
+from ndr_agent.messages import GOODBYE, OPENING, TOO_LONG, UNAVAILABLE, reminder
+from ndr_agent.rescue import Rescue
 from ndr_agent.runtime import open_runtime
 from tests.fake_tms import FakeTms
+from tests.team import set_sign_in, sign_in
 
 
 class Scripted(GenericFakeChatModel):
@@ -97,7 +98,7 @@ def test_stop_opts_out_without_the_model_and_then_stays_silent() -> None:
     tms, model = FakeTms(), _model()
     with _app(model, tms) as client:
         conversation = _start(client)["conversation_id"]
-        assert _say(client, conversation, "STOP") == [GOODBYE["hi"]]
+        assert _say(client, conversation, "STOP") == [GOODBYE["en"]]
         assert _say(client, conversation, "hello?") == []
     assert tms.shipments["DLV0001"]["opted_out"] and model.seen == []
 
@@ -107,16 +108,23 @@ def test_a_model_failure_tells_the_customer_and_hands_over() -> None:
     with _app(model, tms) as client:
         conversation = _start(client)["conversation_id"]
         (note,) = _say(client, conversation, "hello")
-        assert note == UNAVAILABLE["hi"]
+        assert note == UNAVAILABLE["en"]
         assert _say(client, conversation, "hello?") == []
 
 
-def test_an_abusive_customer_gets_one_line_and_ops_takes_over() -> None:
-    model = _model(_call("hand_to_ops", message="A team member will help."), AIMessage("Bye"))
+def test_an_abusive_customer_is_offered_a_person_and_then_handed_over() -> None:
+    offer, handed = "Sorry. Would you like to talk to our team?", "A team member will help."
+    model = _model(
+        _call("customer_upset"),
+        AIMessage(offer),
+        _call("hand_to_ops", message=handed, why="upset"),
+        AIMessage("Bye"),
+    )
     tms = FakeTms()
     with _app(model, tms) as client:
         conversation = _start(client)["conversation_id"]
-        assert _say(client, conversation, "useless idiots") == ["A team member will help."]
+        assert _say(client, conversation, "useless idiots") == [offer]
+        assert _say(client, conversation, "you fools") == [handed]
     assert tms.writes() == []
 
 
@@ -166,7 +174,7 @@ async def test_one_reminder_and_then_ops() -> None:
         await asyncio.sleep(0)
     messages = await conversations.messages(conversation.id)
     assert (await conversations.get(conversation.id)).status == "human"
-    assert len(messages) == 2 and messages[1].text == reminder("hi", brand="Plum")
+    assert len(messages) == 2 and messages[1].text == reminder("en", brand="Plum")
 
 
 @pytest.mark.parametrize("status", ["DELIVERED", "RTO_CONFIRMED"])
@@ -203,7 +211,7 @@ def test_stop_and_the_conversation_survive_a_restart() -> None:
             model=_model(), store=store, transport=tms.transport(), env=env
         ) as b:
             assert b.waker.pending() == 1
-            assert await b.reply(conversation.id, "STOP") == [GOODBYE["hi"]]
+            assert await b.reply(conversation.id, "STOP") == [GOODBYE["en"]]
         async with open_runtime(
             model=_model(), store=store, transport=tms.transport(), env=env
         ) as c:
@@ -250,7 +258,7 @@ def test_the_cost_route_reports_totals() -> None:
 
 
 def test_the_timeline_shows_what_happened_to_a_shipment(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("NDR_OPS_TOKEN", "ops")
+    set_sign_in(monkeypatch)
     model = _model(
         AIMessage("Tomorrow morning?"),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
@@ -262,7 +270,7 @@ def test_the_timeline_shows_what_happened_to_a_shipment(monkeypatch: pytest.Monk
         assert _say(client, conversation, "yes") == ["Booked."]
         url = "/api/shipments/DLV0001/timeline"
         assert client.get(url).status_code == 401
-        entries = client.get(url, headers={"Authorization": "Bearer ops"}).json()
+        entries = client.get(url, headers=sign_in(client)).json()
     assert [e["action"] for e in entries] == ["customer_contacted", "tms.reattempt"]
     assert entries[1]["detail"].startswith("DONE")
 
@@ -327,7 +335,7 @@ def test_past_the_message_limit_a_person_takes_over_and_stop_still_works(
     with _app(model, tms) as client:
         conversation = _start(client)["conversation_id"]
         assert _say(client, conversation, "hello") == ["Which day?"]
-        assert _say(client, conversation, "hello") == [TOO_LONG["hi"]]
+        assert _say(client, conversation, "hello") == [TOO_LONG["en"]]
         assert _say(client, conversation, "hello") == []
         # The agent is silent after a handover, but the opt-out is still recorded.
         assert _say(client, conversation, "STOP") == []

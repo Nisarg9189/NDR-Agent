@@ -8,21 +8,22 @@ for the conversations it started, and never logged. Where state is kept: see `ru
 from __future__ import annotations
 
 import os
-import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.gzip import GZipMiddleware
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field
 
 from ndr_agent.adapters.tms import TmsRefused, TmsUnavailable
-from ndr_agent.console import add_routes
+from ndr_agent.console import add_routes, team_only
 from ndr_agent.costs import Spend
 from ndr_agent.harness.privacy import mask
 from ndr_agent.runtime import Runtime, open_runtime
+from ndr_agent.signin import SignIn
 
 
 class Entry(BaseModel):
@@ -71,6 +72,9 @@ def create_app(
 
     app = FastAPI(title="NDR Agent", lifespan=lifespan, docs_url=None, redoc_url=None)
 
+    # The console's list can hold thousands of chats.
+    app.add_middleware(GZipMiddleware, minimum_size=2000)
+
     @app.get("/health")
     async def health() -> dict[str, bool]:
         return {"ok": True}
@@ -80,14 +84,12 @@ def create_app(
         """Totals only: no ids and nothing about a customer."""
         return app.state.runtime.costs.spend()
 
-    ops_token = os.environ.get("NDR_OPS_TOKEN")
-    add_routes(app, ops_token=ops_token)
-    if ops_token:
+    signin = SignIn.from_env(os.environ)
+    add_routes(app, signin=signin)
+    if signin:
 
-        @app.get("/api/shipments/{awb}/timeline")
-        async def timeline(awb: str, authorization: str = Header("")) -> list[Entry]:
-            if not secrets.compare_digest(authorization.encode(), f"Bearer {ops_token}".encode()):
-                raise HTTPException(401, "UNAUTHORIZED")
+        @app.get("/api/shipments/{awb}/timeline", dependencies=[Depends(team_only(app, signin))])
+        async def timeline(awb: str) -> list[Entry]:
             events = await app.state.runtime.timeline.read(awb)
             return [Entry(at=e.at, action=e.label, detail=mask(e.text)) for e in events]
 

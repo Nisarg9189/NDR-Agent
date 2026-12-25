@@ -56,8 +56,8 @@ async def test_a_second_failure_leaves_one_active_chat_and_one_reminder() -> Non
         new, first = await runtime.start("k", AGAIN, key="N2")
         assert new.id != old.id and "cash" in first[0]
         assert [c.status for c in await runtime.conversations.all()] == ["closed", "open"]
-        assert await runtime._store.aget(PENDING, old.id) is None
-        assert await runtime._store.aget(PENDING, new.id) is not None
+        assert await runtime.store.aget(PENDING, old.id) is None
+        assert await runtime.store.aget(PENDING, new.id) is not None
         # The feed repeating the first failure does not bring its chat back.
         assert (await runtime.start("k", NDR, key="N1"))[0].status == "closed"
         assert (await runtime.conversations.get(new.id)).status == "open"
@@ -68,7 +68,7 @@ async def test_a_second_failure_stays_with_the_person_who_took_over() -> None:
         old, _ = await runtime.start("k", NDR, key="N1")
         await runtime.take_over(old.id)
         assert (await runtime.start("k", AGAIN, key="N2"))[0].id == old.id
-        assert len(await runtime._store.asearch(CONVERSATIONS)) == 1
+        assert len(await runtime.store.asearch(CONVERSATIONS)) == 1
 
 
 async def test_a_booking_counts_only_for_the_chat_that_made_it() -> None:

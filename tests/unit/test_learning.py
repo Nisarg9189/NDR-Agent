@@ -137,4 +137,4 @@ async def test_the_answer_format_copied_back_is_not_kept_as_a_note() -> None:
         for text in ("...", "<the note>", NOTE):
             report = json.dumps({"observations": [{"text": text, "evidence": ["..."]}]})
             await rt.learning._apply(SKILL, report)
-        assert [n.text for n in await ObservationStore(rt._store).list(SKILL)] == [NOTE]
+        assert [n.text for n in await ObservationStore(rt.store).list(SKILL)] == [NOTE]

@@ -180,6 +180,10 @@ class EventBus:
 BUS = EventBus()
 
 
+def _key(event: Event) -> str:
+    return f"{event.at:017.6f}-{event.id}"
+
+
 class EventLog:
     """A thread's events in the deployment store: the durable twin of the bus.
 
@@ -198,12 +202,19 @@ class EventLog:
     async def append(self, event: Event) -> None:
         if self._store is None or not event.thread_id:
             return
-        key = f"{event.at:017.6f}-{event.id}"
+        key = _key(event)
         try:
             # No expiry: this is the shipment's timeline. Phone numbers are masked before it.
-            await self._store.aput(self._namespace(event.thread_id), key, mask(event.to_value()))
+            # Our own id is put back: one that happens to be all digits is masked as a number.
+            value = {**mask(event.to_value()), "id": event.id}
+            await self._store.aput(self._namespace(event.thread_id), key, value)
         except Exception as error:  # noqa: BLE001 - the bus copy still reached every subscriber
             _LOGGER.warning("[harness] logging %s failed: %s", event.kind, type(error).__name__)
+
+    async def delete(self, event: Event) -> None:
+        """Take one event out, as `read` returned it."""
+        if self._store is not None:
+            await self._store.adelete(self._namespace(event.thread_id), _key(event))
 
     async def read(self, thread_id: str, *, since: float = 0.0, limit: int = 500) -> list[Event]:
         if self._store is None:

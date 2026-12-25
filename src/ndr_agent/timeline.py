@@ -6,8 +6,11 @@ outcomes, never anything the customer wrote.
 
 from __future__ import annotations
 
+from collections import Counter
+from datetime import datetime
 from typing import Any
 
+from ndr_agent.adapters.conversations import Conversation
 from ndr_agent.harness import events as ev
 
 #: A rescue's own namespace, apart from the usage events kept per conversation.
@@ -18,7 +21,24 @@ class Timeline:
     def __init__(self, bus: ev.EventBus, store: Any) -> None:
         self._bus = bus
         self._log = ev.EventLog(store)
+        self._changes: Counter[str] = Counter()
         bus.subscribe(self._on_event)
+
+    def version(self, awb: str) -> int:
+        """Changes with the shipment's timeline."""
+        return self._changes[awb]
+
+    async def of(self, conversation: Conversation) -> list[ev.Event]:
+        """One conversation's part: the timeline belongs to the shipment, which may have several."""
+        started = datetime.fromisoformat(conversation.created_at).timestamp()
+        replaced = conversation.replaced_at
+        ended = datetime.fromisoformat(replaced).timestamp() if replaced else float("inf")
+        return [e for e in await self.read(conversation.awb) if started <= e.at < ended]
+
+    async def forget(self, conversation: Conversation) -> None:
+        for event in await self.of(conversation):
+            await self._log.delete(event)
+        self._changes[conversation.awb] += 1
 
     def note(self, awb: str, action: str, detail: str = "") -> None:
         self._bus.publish(ev.Event(ev.SHIPMENT_ACTION, awb, "rescue", label=action, text=detail))
@@ -45,3 +65,4 @@ class Timeline:
                 id=event.id,
             )
         )
+        self._changes[event.thread_id] += 1

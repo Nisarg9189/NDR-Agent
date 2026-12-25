@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,7 +13,8 @@ from langgraph.store.memory import InMemoryStore
 from ndr_agent.adapters.channel import StoreChannel
 from ndr_agent.adapters.conversations import ConversationStore
 from ndr_agent.adapters.tms import RateLimiter, TmsClient
-from ndr_agent.tools.tms_tools import NOT_CONFIRMED, NOT_OURS, build_tms_tools, tidy_address
+from ndr_agent.changes import NOT_CONFIRMED, delivery_days, tidy_address
+from ndr_agent.tools.tms_tools import NOT_OURS, build_tms_tools
 from tests.fake_tms import FakeTms
 
 AWB = "DLV0001"
@@ -32,8 +33,13 @@ class Rig:
         client = TmsClient(
             "key", transport=self.tms.transport(), limiter=RateLimiter(1000), sleep=_no_wait
         )
+        self.noted: list[str] = []
         self.tools = build_tms_tools(
-            client, self.conversations, StoreChannel(self.conversations), clock=lambda: NOW
+            client,
+            self.conversations,
+            StoreChannel(self.conversations),
+            clock=lambda: NOW,
+            note=lambda _awb, action, _detail: self.noted.append(action),
         )
         self.id = ""
 
@@ -116,6 +122,11 @@ async def test_a_mistyped_pincode_is_not_saved_in_the_street_line() -> None:
         ("Plot 9, landmark SBI ATM", "SBI ATM", ("Plot 9", "SBI ATM")),
         ("Plot 9, landmark SBI ATM, 40002", "", ("Plot 9", "SBI ATM")),
         ("Plot 9, near", "SBI ATM", ("Plot 9", "SBI ATM")),
+        ("Plot 9, Lane 4, near SBI ATM", "", ("Plot 9, Lane 4", "SBI ATM")),
+        ("Plot 9, near SBI ATM", "SBI ATM", ("Plot 9", "SBI ATM")),
+        ("Plot 9, SBI ATM ke paas", "", ("Plot 9", "SBI ATM")),
+        ("Plot 9, एसबीआई एटीएम के पास", "", ("Plot 9", "एसबीआई एटीएम")),
+        ("near SBI ATM", "", ("near SBI ATM", "")),
         ("Plot 9, ke paas", "SBI ATM", ("Plot 9", "SBI ATM")),
         ("Flat 2, Landmark Towers, MG Road", "", ("Flat 2, Landmark Towers, MG Road", "")),
         ("Flat 2, Nearby Colony", "Nearline Mall", ("Flat 2, Nearby Colony", "Nearline Mall")),
@@ -216,6 +227,7 @@ async def test_stop_says_goodbye_once_and_then_nothing_acts() -> None:
     assert (await rig.call("stop_messaging", goodbye="Okay, no more messages.")).startswith("DONE")
     assert rig.shipment["opted_out"]
     assert [m.text for m in await rig.conversations.messages(rig.id)] == ["Okay, no more messages."]
+    assert rig.noted == ["opted_out", "tms.opt-out"]
     assert await rig.call("switch_to_prepaid") == NOT_OURS
 
 
@@ -288,3 +300,33 @@ async def test_a_day_and_slot_are_not_booked_before_they_are_read_back() -> None
     assert rig.tms.writes() == []
     await rig.asks("Thursday evening, is that right?")
     assert (await rig.call("reschedule", **other)).startswith("DONE")
+
+
+async def test_an_upset_customer_is_offered_a_person_before_being_handed_over() -> None:
+    rig = await Rig().open()
+    handed = {"message": "A team member will help.", "why": "upset"}
+    assert "customer_upset first" in await rig.call("hand_to_ops", **handed)
+    assert (await rig.call("customer_upset")).startswith("DONE")
+    assert (await rig.conversations.get(rig.id)).status == "open"
+    assert "hand_to_ops now" in await rig.call("customer_upset")
+    assert (await rig.call("hand_to_ops", **handed)).startswith("DONE")
+    assert (await rig.conversations.get(rig.id)).status == "human"
+    assert rig.noted == ["customer_upset", "handed_to_ops"]
+
+
+async def test_someone_who_asks_for_a_person_gets_one_at_once() -> None:
+    rig = await Rig().open()
+    done = await rig.call("hand_to_ops", message="A team member will help.", why="asked")
+    assert done.startswith("DONE")
+
+
+@pytest.mark.parametrize(
+    ("today", "days"),
+    [
+        (date(2026, 12, 22), [22, 23, 24, 25]),
+        (date(2026, 12, 24), [24, 25, 26]),  # Sunday is the third day; Monday is the fourth
+        (date(2026, 12, 27), [28, 29, 30]),
+    ],
+)
+def test_a_sunday_uses_up_one_of_the_days_ahead(today: date, days: list[int]) -> None:
+    assert [day.day for day in delivery_days(today)] == days

@@ -154,6 +154,18 @@ async def test_the_feed_leaves_room_for_conversations() -> None:
     assert clock.slept == [60]
 
 
+async def test_waiting_for_room_takes_no_slot() -> None:
+    clock = Clock()
+    limiter = RateLimiter(clock=clock, sleep=clock.sleep)
+    for _ in range(30 - LIVE_RESERVE):
+        await limiter.room(reserve=LIVE_RESERVE)
+        await limiter.acquire()
+    await limiter.room()
+    assert clock.slept == []
+    await limiter.room(reserve=LIVE_RESERVE)
+    assert clock.slept == [60]
+
+
 def test_clients_of_one_key_share_a_limiter() -> None:
     assert limiter_for("a") is limiter_for("a")
     assert limiter_for("a") is not limiter_for("b")

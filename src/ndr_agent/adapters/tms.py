@@ -17,7 +17,7 @@ import json
 import random
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any
 from urllib.parse import quote
 
@@ -71,13 +71,17 @@ class RateLimiter:
 
     async def acquire(self, *, reserve: int = 0) -> None:
         """Wait for a slot. `reserve` slots are left for callers that pass a smaller one."""
+        await self.room(reserve=reserve)
+        self._sent.append(self._clock())
+
+    async def room(self, *, reserve: int = 0) -> None:
+        """Wait until there is a slot without taking it, before work that will need several."""
         allowed = max(1, self._limit - reserve)
         while True:
             now = self._clock()
             while self._sent and now - self._sent[0] >= self._window:
                 self._sent.popleft()
             if now >= self._paused_until and len(self._sent) < allowed:
-                self._sent.append(now)
                 return
             wait = self._paused_until - now
             if len(self._sent) >= allowed:
@@ -150,12 +154,22 @@ class TmsClient:
     async def aclose(self) -> None:
         await self._http.aclose()
 
+    async def quiet(self) -> None:
+        """Wait until customers have room, before work that nobody is waiting for."""
+        await self._limiter.room(reserve=LIVE_RESERVE)
+
     # -- reads --------------------------------------------------------------------------------
 
     async def open_ndrs(self) -> list[dict[str, Any]]:
         """Every open NDR, all pages. A list that changes while it is paged can skip or repeat
         an entry: repeats are dropped here, and the next poll picks up a skipped one."""
         found: dict[str, dict[str, Any]] = {}
+        async for page in self.ndr_pages():
+            found.update({ndr["ndr_id"]: ndr for ndr in page})
+        return list(found.values())
+
+    async def ndr_pages(self) -> AsyncIterator[list[dict[str, Any]]]:
+        """The open NDRs a page at a time, for a caller that acts on each page as it comes."""
         page: int | None = 1
         while page is not None:
             body = await self._request(
@@ -164,9 +178,8 @@ class TmsClient:
                 params={"status": "open", "page": page, "per_page": PER_PAGE},
                 reserve=LIVE_RESERVE,
             )
-            found.update({ndr["ndr_id"]: ndr for ndr in body["data"]})
+            yield body["data"]
             page = body["next_page"]
-        return list(found.values())
 
     async def first_ndrs(self) -> list[dict[str, Any]]:
         """The first page of open NDRs: one request."""

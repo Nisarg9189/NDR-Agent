@@ -1,6 +1,7 @@
 # Ops console
 
-The team's inbox of every failed delivery, with takeover and metrics. Needs `NDR_OPS_TOKEN`.
+The team's inbox of every failed delivery, with takeover and metrics. The team signs in with
+`NDR_OPS_EMAIL` and `NDR_OPS_PASSWORD`.
 
 ```bash
 npm install

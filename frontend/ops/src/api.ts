@@ -25,9 +25,35 @@ export interface Row {
   gpu_inr: number;
   cost_state: "recorded" | "none" | "missing";
   customer_messages: number;
+  /** Part of the live demo, which the results leave out. */
+  demo: boolean;
+  /** A script plays this customer. */
+  scripted: boolean;
+}
+
+/** The live demo: what it is doing now, and its totals since the last reset. */
+export interface Demo {
+  available: boolean;
+  polling: boolean;
+  loading: boolean;
+  found: number;
+  started: number;
+  already: number;
+  failed: number;
+  next_poll_at: number | null;
+  playing: boolean;
+  played: number;
+  to_play: number;
+  resetting: boolean;
+  problem: string;
+  contacted: number;
+  replied: number;
+  saved: number;
+  cost_inr: number;
 }
 
 export interface Inbox {
+  demo: Demo;
   metrics: {
     contacted: number;
     resolved: number;
@@ -56,6 +82,17 @@ export interface Detail {
   conversation: Row;
   messages: Line[];
   actions: { at: number; action: string; detail: string }[];
+}
+
+/** A change a person saves in the TMS. */
+export interface Change {
+  action: "reschedule" | "address" | "landmark" | "prepaid" | "return";
+  date?: string;
+  slot?: string;
+  line1?: string;
+  landmark?: string;
+  city?: string;
+  pincode?: string;
 }
 
 /** What a brand allows and how it sounds; `saved_at` is empty until the team changes it. */
@@ -92,15 +129,23 @@ async function call<T>(path: string, options: { token?: string; body?: unknown; 
   return (await response.json()) as T;
 }
 
+/** A pass for the console, which runs out by itself. */
+export const signIn = (email: string, password: string) =>
+  call<{ token: string }>("/api/ops/sign-in", { body: { email, password } }).then((pass) => pass.token);
+
 const one = (id: string) => `/api/ops/conversations/${encodeURIComponent(id)}`;
 const brand = (name: string) => `/api/ops/brands/${encodeURIComponent(name)}`;
 export const ops = (token: string) => ({
   /** Lets the server get ready for a chat. The console works without it. */
   opened: () =>
     void fetch("/api/ops/open", { method: "POST", headers: { Authorization: `Bearer ${token}` } }).catch(() => {}),
+  signOut: () =>
+    void fetch("/api/ops/sign-out", { method: "POST", headers: { Authorization: `Bearer ${token}` } }).catch(() => {}),
   inbox: () => call<Inbox>("/api/ops/conversations", { token }),
   detail: (id: string) => call<Detail>(one(id), { token }),
   takeOver: (id: string) => call<Detail>(`${one(id)}/takeover`, { token, post: true }),
+  handBack: (id: string) => call<Detail>(`${one(id)}/hand-back`, { token, post: true }),
+  change: (id: string, change: Change) => call<Detail>(`${one(id)}/change`, { token, body: change }),
   close: (id: string) => call<Detail>(`${one(id)}/close`, { token, post: true }),
   shipment: (id: string) => call<Shipment>(`${one(id)}/shipment`, { token }),
   say: (id: string, text: string) => call<Detail>(`${one(id)}/messages`, { token, body: { text } }),
@@ -109,5 +154,7 @@ export const ops = (token: string) => ({
     call<Brand>(brand(name), { token, method: "PUT", body: { tone, actions, languages } }),
   resetBrand: (name: string) => call<Brand>(brand(name), { token, method: "DELETE" }),
   demo: () => call<Row>("/api/ops/demo", { token, post: true }),
+  liveDemo: (action: "poll" | "stop" | "play" | "reset") =>
+    call<unknown>(`/api/ops/live-demo/${action}`, { token, post: true }),
 });
 

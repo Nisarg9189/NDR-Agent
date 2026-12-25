@@ -11,6 +11,7 @@ const SHAPES = {
   person: '<circle cx="12" cy="7.5" r="4"/><path d="M4.5 21v-2a5 5 0 0 1 5-5h5a5 5 0 0 1 5 5v2z"/>',
   coins:
     '<ellipse cx="14.5" cy="5.5" rx="7" ry="2.8"/><path d="M7.5 5.5v3.8M21.5 5.5v9.6c0 1.2-2 2.2-4.7 2.6M21.5 10.3c0 1.2-2 2.2-4.7 2.6"/><ellipse cx="9" cy="12" rx="7" ry="2.8"/><path d="M2 12v7c0 1.6 3.1 2.8 7 2.8s7-1.2 7-2.8v-7M2 15.5c0 1.6 3.1 2.8 7 2.8s7-1.2 7-2.8"/>',
+  mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.500 7 8.500 6 8.500-6"/>',
   search: '<circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5.5 5.5"/>',
   plus: '<path d="M12 4v16M4 12h16"/>',
   copy: '<rect x="8" y="8" width="12.5" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5.500a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2H8"/>',

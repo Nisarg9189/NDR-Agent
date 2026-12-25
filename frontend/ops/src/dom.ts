@@ -45,6 +45,13 @@ export const reason = (code: string) => REASONS[code] ?? code;
 export const language = (code: string) => LANGUAGES[code.toLowerCase()] ?? (code || "–");
 export const chip = (state: State) => el("span", `chip ${state}`, STATES[state]);
 
+/** Draws `rows` a hundred at a time: thousands at once would make every refresh slow. */
+export function paged<T>(rows: T[], limit: number, draw: (row: T) => Node, more: () => void): Node[] {
+  const drawn = rows.slice(0, limit).map(draw);
+  if (rows.length > limit) drawn.push(button(`Show more (${(rows.length - limit).toLocaleString("en-IN")} left)`, "more", more));
+  return drawn;
+}
+
 /** What a chat cost. A dash means it is not known, which is not the same as free. */
 export function costs(row: Row) {
   return {

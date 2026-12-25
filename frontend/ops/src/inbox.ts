@@ -1,8 +1,11 @@
 import { ApiError, ops, type Detail, type Inbox, type Line, type Row, type Shipment } from "./api";
-import { FIGURES, change, sparkline, started, type Figure } from "./charts";
+import { change, sparkline, started, type Figure } from "./charts";
 import { brandsPage } from "./brands";
-import { ago, button, chip, composer, costs, el, every, language, reason } from "./dom";
+import { changeBar } from "./changes";
+import { demoBar } from "./demo";
+import { ago, button, chip, composer, costs, el, every, language, paged, reason } from "./dom";
 import { icon, type Icon } from "./icons";
+import { logo, signInPage } from "./signin";
 import { reports, shipments } from "./tables";
 
 const TOKEN = "ndr.ops.token";
@@ -10,8 +13,10 @@ const FILTERS = [
   ["all", "All"],
   ["open", "Open"],
   ["needs", "Needs you"],
+  ["demo", "Demo"],
 ] as const;
 type Filter = (typeof FILTERS)[number][0];
+const PAGE = 100;
 
 const VIEWS = {
   queue: ["Queue", "chats", "AI chats with customers after a failed delivery. Monitor, take over, and resolve."],
@@ -23,6 +28,8 @@ type View = keyof typeof VIEWS;
 
 const HANDOFFS: Record<string, string> = {
   "asked for in the chat": "Asked for a person",
+  "the customer was upset": "Customer was upset",
+  "the agent could not help": "Agent could not help",
   "no reply": "No reply",
   "message limit": "Message limit",
   "taken over in the console": "Taken over",
@@ -35,6 +42,8 @@ const ACTIONS: Record<string, string> = {
   customer_contacted: "Customer contacted",
   reminder_sent: "Reminder sent",
   handed_to_ops: "Handed to team",
+  handed_to_agent: "Given back to agent",
+  customer_upset: "Upset, offered a person",
   opted_out: "Customer opted out",
   closed: "Chat closed",
   ndr_received: "Delivery failed",
@@ -53,10 +62,12 @@ function describe({ action, detail }: Detail["actions"][number]): { label: strin
   if (action === "handed_to_ops") {
     return { label: `${label} — ${HANDOFFS[detail] ?? (detail || "No reason given")}`, kind: "team" };
   }
+  if (action === "handed_to_agent") return { label, kind: "team" };
   if (action === "needs_check") return { label: "Change to check in TMS", kind: "bad" };
   if (!action.startsWith("tms.")) return { label, kind: "good" };
   const done = detail.startsWith("DONE") || detail === "done";
-  return { label: `${label} ${done ? "saved" : "not saved"} in TMS`, kind: done ? "good" : "bad" };
+  const by = detail.startsWith("DONE by our team") ? " by Support" : "";
+  return { label: `${label} ${done ? "saved" : "not saved"} in TMS${by}`, kind: done ? "good" : "bad" };
 }
 
 const clock = (at: number) => new Date(at).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
@@ -65,15 +76,15 @@ const day = (at: number) => new Date(at).toLocaleDateString("en-GB", { day: "num
 const SENDERS: Record<Line["sender"], string> = { agent: "Agent", customer: "Customer", ops: "Support (You)" };
 
 /** Messages and actions together, in the order they happened. */
-function history({ messages, actions }: Detail): HTMLElement[] {
+function history({ conversation, messages, actions }: Detail): HTMLElement[] {
   const said = messages.map((m) => {
     const at = Date.parse(m.at);
-    const who = el("div", "who", el("b", "", SENDERS[m.sender]), el("span", "", clock(at)));
+    const who = el("div", "who", el("b", "", m.sender === "customer" && conversation.scripted ? "Customer (scripted)" : SENDERS[m.sender]), el("span", "", clock(at)));
     return { at, node: el("div", `bubble ${m.sender}`, who, m.text) };
   });
   // The timeline lists everything; the chat marks only what changed the shipment or who answers.
   const done = actions
-    .filter((a) => a.action.startsWith("tms.") || ["handed_to_ops", "needs_check"].includes(a.action))
+    .filter((a) => a.action.startsWith("tms.") || ["handed_to_ops", "handed_to_agent", "needs_check"].includes(a.action))
     .map((a) => {
       const { label, kind } = describe(a);
       const mark = kind === "team" ? icon("person") : el("i", "mark", icon(kind === "good" ? "tick" : "close"));
@@ -82,37 +93,13 @@ function history({ messages, actions }: Detail): HTMLElement[] {
   return [...said, ...done].sort((a, b) => a.at - b.at).map((entry) => entry.node);
 }
 
-const logo = () => el("div", "logo", icon("box"), el("div", "", el("b", "", "Dellivery"), el("span", "", "NDR Desk")));
-
 export function inbox(root: HTMLElement): () => void {
   const token = sessionStorage.getItem(TOKEN);
-  return token ? board(root, token) : signIn(root);
-}
-
-function signIn(root: HTMLElement): () => void {
-  const input = el("input", "");
-  input.type = "password";
-  input.setAttribute("aria-label", "Team token");
-  const peek = button(icon("eye"), "peek", () => {
-    input.type = input.type === "password" ? "text" : "password";
-  });
-  peek.setAttribute("aria-label", "Show or hide the token");
-  const form = el(
-    "form",
-    "signin",
-    el("label", "", "Team token"),
-    el("div", "secret", input, peek),
-    el("button", "primary", "Open inbox"),
-  );
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    sessionStorage.setItem(TOKEN, input.value.trim());
+  if (token) return board(root, token);
+  return signInPage(root, (given) => {
+    sessionStorage.setItem(TOKEN, given);
     window.dispatchEvent(new HashChangeEvent("hashchange"));
   });
-  const welcome = el("section", "nothing", icon("lock"), el("h2", "", "Sign in"), el("p", "", "Enter your team token to open the inbox."));
-  root.replaceChildren(el("div", "app", el("aside", "side", logo(), form, el("div", "photo")), el("main", "main", welcome)));
-  input.focus();
-  return () => {};
 }
 
 function board(root: HTMLElement, token: string): () => void {
@@ -124,6 +111,7 @@ function board(root: HTMLElement, token: string): () => void {
   let selected = "";
   let view: View = "queue";
   let filter: Filter = "all";
+  let limit = PAGE;
   let brand = "";
   let why = "";
   let search = "";
@@ -140,7 +128,10 @@ function board(root: HTMLElement, token: string): () => void {
     draw();
     void refresh();
   };
-  const signOut = (className: string) => button([icon("exit"), "Sign out"], className, leave);
+  const signOut = (className: string) => button([icon("exit"), "Sign out"], className, () => {
+    api.signOut();
+    leave();
+  });
 
   const nav = el("nav", "nav");
   const links = (Object.keys(VIEWS) as View[]).map((key) => {
@@ -180,7 +171,7 @@ function board(root: HTMLElement, token: string): () => void {
   });
   const brandPick = picker("Brand", (value) => (brand = value));
   const reasonPick = picker("Failure reason", (value) => (why = value));
-  const demo = button([icon("plus"), "New demo chat"], "primary demo", () =>
+  const demo = button([icon("plus"), "New chat"], "primary demo", () =>
     void api
       .demo()
       .then((row) => open(row.id))
@@ -193,14 +184,24 @@ function board(root: HTMLElement, token: string): () => void {
   const head = el("header", "chat-head");
   const thread = el("div", "thread");
   const reply = composer(icon("lock"), icon("send"), async (text) => show(await api.say(selected, text)));
+  const changes = changeBar(async (change) => show(await api.change(selected, change)));
   const info = el("aside", "info");
   const queue = el(
     "div",
     "columns",
     el("section", "queue", tabs, list),
-    el("section", "desk", head, el("div", "chat", thread, reply.form), info),
+    el("section", "desk", head, el("div", "chat", thread, changes.node, reply.form), info),
   );
   const page = el("div", "page");
+  const live = demoBar(
+    api,
+    async () => {
+      filter = "demo";
+      limit = PAGE;
+      await refresh();
+    },
+    failed,
+  );
   const brands = brandsPage(api, failed);
 
   root.replaceChildren(
@@ -214,6 +215,7 @@ function board(root: HTMLElement, token: string): () => void {
         el("header", "top", el("div", "", title, subtitle), el("div", "top-right", light, bell, team, topOut)),
         metrics,
         notice,
+        live.node,
         filters,
         queue,
         page,
@@ -242,9 +244,11 @@ function board(root: HTMLElement, token: string): () => void {
     const code = error instanceof ApiError ? error.code : "";
     notice.textContent =
       code === "NOTHING_TO_START"
-        ? "No new failed delivery to start. Set NDR_TMS_KEY if it is not set."
+        ? "Every failed delivery has a chat already. Open one from the list."
         : code === "OPTED_OUT"
           ? "This customer asked for no more messages."
+          : code === "MESSAGE_LIMIT"
+            ? "This customer has used all the messages the agent may answer, so a person has to go on."
           : "Could not reach the server. Trying again.";
   }
 
@@ -260,7 +264,8 @@ function board(root: HTMLElement, token: string): () => void {
   async function refresh() {
     try {
       data = await api.inbox();
-      selected ||= data.conversations[0]?.id ?? "";
+      // A reset may have deleted the chat that was open.
+      if (!data.conversations.some((r) => r.id === selected)) selected = inTab(filter)[0]?.id ?? "";
       draw();
       if (!selected) drawEmpty();
       else if (view === "queue") show(await api.detail(selected));
@@ -278,7 +283,7 @@ function board(root: HTMLElement, token: string): () => void {
   function draw() {
     for (const [key, link] of links) link.classList.toggle("on", key === view);
     [title.textContent, , subtitle.textContent] = VIEWS[view];
-    metrics.hidden = queue.hidden = view !== "queue";
+    metrics.hidden = queue.hidden = live.node.hidden = view !== "queue";
     page.hidden = view === "queue";
     const plain = view === "reports" || view === "brands";
     filters.hidden = bell.hidden = team.hidden = plain;
@@ -302,22 +307,34 @@ function board(root: HTMLElement, token: string): () => void {
     offer(brandPick.select, data.conversations.map((r) => r.brand), (v) => v);
     offer(reasonPick.select, data.conversations.map((r) => r.reason_code), reason);
 
-    if (view === "shipments") page.replaceChildren(shipments("All Shipments", matching(), (id) => void open(id)));
-    else if (view === "reports") page.replaceChildren(...reports(data, (id) => void open(id)));
+    if (view === "shipments") page.replaceChildren(shipments("All Shipments", matching(), (id) => void open(id), 200));
+    else if (view === "reports") page.replaceChildren(...reports({ ...data, conversations: real() }, (id) => void open(id)));
     else if (view === "brands") {
       // Built once: the inbox refreshes every few seconds, and must not wipe what is being typed.
       if (page.firstChild !== brands.node) page.replaceChildren(brands.node);
     } else {
+      live.draw(data.demo);
       drawMetrics(data);
       drawList();
     }
   }
 
-  function drawMetrics({ metrics: m, conversations: rows }: Inbox) {
+  /** The chats the results are about: not the live demo's. */
+  const real = () => (data?.conversations ?? []).filter((r) => !r.demo);
+
+  function inTab(key: Filter): Row[] {
+    return matching().filter((r) =>
+      key === "demo" ? r.demo : !r.demo && (key === "all" || (key === "open" ? r.status === "open" : r.state === "needs_person")),
+    );
+  }
+
+  function drawMetrics({ metrics: m }: Inbox) {
+    const rows = real();
+    const active = started(rows, 7).length > 0;
     /** `better` is the direction that is good news; `unit` is empty for a percentage change. */
     const stat = (name: Icon, label: string, value: string, figure: Figure, colour: string, better: 1 | -1, unit = "") => {
       const moved = change(rows, figure, !unit);
-      let trend = el("span", "trend-note", FIGURES.contacted(started(rows, 7)) ? "New this week" : "No chats this week");
+      let trend = el("span", "trend-note", active ? "New this week" : "No chats this week");
       if (moved !== null) {
         const size = `${moved < 0 ? "−" : "+"}${Math.abs(moved).toFixed(1)}${unit ? ` ${unit}` : "%"}`;
         const good = Math.sign(moved) === better;
@@ -332,8 +349,14 @@ function board(root: HTMLElement, token: string): () => void {
         "div",
         "kpi",
         icon(name),
-        el("div", "", el("span", "label", label), el("b", "", value), trend),
-        sparkline(rows, figure, colour),
+        el(
+          "div",
+          "",
+          el("span", "label", label),
+          el("b", "", value),
+          // Nothing to draw without chats. The line takes what room the words leave.
+          el("div", "week-line", trend, ...(active ? [sparkline(rows, figure, colour)] : [])),
+        ),
       );
     };
     metrics.replaceChildren(
@@ -346,14 +369,12 @@ function board(root: HTMLElement, token: string): () => void {
   }
 
   function drawList() {
-    const rows = matching();
-    const inTab = (key: Filter) =>
-      rows.filter((r) => key === "all" || (key === "open" ? r.status === "open" : r.state === "needs_person"));
     tabs.replaceChildren(
       ...FILTERS.map(([key, label]) => {
         const size = inTab(key).length;
         const tab = button(`${label} (${size.toLocaleString("en-IN")})`, key === filter ? "on" : "", () => {
           filter = key;
+          limit = PAGE;
           drawList();
         });
         if (key === "needs" && size) tab.append(el("i", "dot"));
@@ -361,7 +382,14 @@ function board(root: HTMLElement, token: string): () => void {
       }),
     );
     const visible = inTab(filter);
-    list.replaceChildren(...visible.map(item));
+    const scrolled = list.scrollTop;
+    list.replaceChildren(
+      ...paged(visible, limit, item, () => {
+        limit += PAGE;
+        drawList();
+      }),
+    );
+    list.scrollTop = scrolled;
     if (!visible.length) list.append(el("p", "empty", data?.conversations.length ? "No shipments match." : "No conversations yet."));
   }
 
@@ -377,7 +405,7 @@ function board(root: HTMLElement, token: string): () => void {
   }
 
   function drawEmpty() {
-    head.replaceChildren(el("p", "empty", "No conversations yet. Use “New demo chat”."));
+    head.replaceChildren(el("p", "empty", "No conversations yet. Use “New chat”."));
     thread.replaceChildren();
     info.replaceChildren();
     reply.enable(false, "");
@@ -391,15 +419,24 @@ function board(root: HTMLElement, token: string): () => void {
     link.href = `/app/chat/#${row.id}`;
     link.target = "_blank";
     link.rel = "noreferrer";
-    const takeOver = button([icon("person"), "Take over"], "primary", () => void api.takeOver(row.id).then(show).catch(failed));
-    takeOver.disabled = row.status === "human" || row.state === "stopped";
+    const human = row.status === "human";
+    // Whoever has the chat, the first button gives it to the other.
+    const takeOver = button([icon(human ? "chat" : "person"), human ? "Give to agent" : "Take over"], "primary", () => {
+      takeOver.disabled = true;
+      // The agent may first answer a message that is waiting, which takes some seconds.
+      void (human ? api.handBack(row.id) : api.takeOver(row.id)).then(show).catch((error) => {
+        takeOver.disabled = false;
+        failed(error);
+      });
+    });
+    takeOver.disabled = row.state === "stopped";
     const close = button([icon("close"), "Close"], "", () => void api.close(row.id).then(show).catch(failed));
     close.disabled = row.status === "closed";
     const copy = button(icon("copy"), "copy", () => void navigator.clipboard?.writeText(row.awb));
     copy.setAttribute("aria-label", "Copy AWB");
     copy.title = "Copy AWB";
     // Redrawn only when something was added, so reading older messages is not interrupted.
-    const key = `${row.id}:${row.state}:${detail.messages.length}:${detail.actions.length}`;
+    const key = `${row.id}:${row.status}:${row.state}:${row.scripted}:${detail.messages.length}:${detail.actions.length}`;
     if (key !== shown) {
       shown = key;
       head.replaceChildren(
@@ -420,7 +457,7 @@ function board(root: HTMLElement, token: string): () => void {
       thread.replaceChildren(...history(detail));
       thread.scrollTop = thread.scrollHeight;
     }
-    const human = row.status === "human";
+    changes.enable(row.id, human);
     reply.enable(human, human ? "Reply as Support..." : row.state === "stopped" ? "This customer opted out" : "Take over this chat to reply...");
     drawInfo();
     void loadShipment(row.id, `${row.id}:${detail.actions.length}`);
@@ -452,12 +489,6 @@ function board(root: HTMLElement, token: string): () => void {
       const { label, kind } = describe(a);
       return el("li", kind, el("span", "", label), el("time", "", `${day(a.at * 1000)}, ${clock(a.at * 1000)}`));
     });
-    // The two ways a chat can still end, shown grey until one happens.
-    for (const action of ["opted_out", "closed"]) {
-      if (!detail.actions.some((a) => a.action === action)) {
-        events.push(el("li", "later", el("span", "", ACTIONS[action]!), el("time", "", "—")));
-      }
-    }
     const panel = (name: Icon, heading: string, ...body: Node[]) =>
       el("section", "", el("h2", "", icon(name), heading), ...body);
     const cost = (label: string, value: string) =>

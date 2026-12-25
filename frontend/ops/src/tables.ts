@@ -18,6 +18,9 @@ export function shipments(title: string, rows: Row[], open: (id: string) => void
     "section",
     "card",
     el("h2", "", title),
+    ...(newest.length < rows.length && limit > 5
+      ? [el("p", "empty", `The latest ${limit} of ${rows.length.toLocaleString("en-IN")}. Search by AWB to find another.`)]
+      : []),
     newest.length
       ? table(
           "shipments",
@@ -90,7 +93,7 @@ export function reports(data: Inbox, open: (id: string) => void): HTMLElement[] 
         "nothing",
         icon("report"),
         el("h2", "", "Nothing to report yet"),
-        el("p", "", "There are no chats to report on. Start one with “New demo chat” in the queue."),
+        el("p", "", "There are no chats to report on. Start one with “New chat” in the queue."),
       ),
     ];
   }

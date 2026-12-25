@@ -30,6 +30,8 @@ def build_middleware(
     bus: ev.EventBus | None = None,
     redact: Callable[[str], list[Span]] | None = None,
     languages: Sequence[str] | None = None,
+    opened_in: str | None = None,
+    follows: bool = False,
 ) -> list[AgentMiddleware]:
     """`redact` finds addresses to hide from the model; None sends them as typed."""
     return [
@@ -38,7 +40,12 @@ def build_middleware(
         ToolErrorBoundary(),
         PhoneMaskMiddleware(),
         *([AddressMaskMiddleware(redact)] if redact else []),
-        TodayMiddleware(clock=clock, **({"languages": languages} if languages else {})),
+        TodayMiddleware(
+            clock=clock,
+            opened_in=opened_in,
+            follows=follows,
+            **({"languages": languages} if languages else {}),
+        ),
         ReplyCheckMiddleware(),
         ModelFailureBoundary(),
         model_retry(),

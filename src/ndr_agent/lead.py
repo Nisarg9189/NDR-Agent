@@ -50,9 +50,12 @@ def build_lead(
     redact: Callable[[str], list[Span]] | None = None,
     notes: str = "",
     rules: BrandRules | None = None,
+    language: str | None = None,
+    follows: bool = False,
     checkpointer: Any | None = None,
 ) -> Any:
-    """`rules` are the brand's; without them everything is allowed."""
+    """`rules` are the brand's; without them everything is allowed. `language` is the chat's, and
+    `follows` whether it changes with what the customer writes."""
     register_profile()
     languages = None
     if rules:
@@ -66,6 +69,12 @@ def build_lead(
         system_prompt=system_prompt(ndr) + notes,
         checkpointer=checkpointer,
         middleware=build_middleware(
-            [tool.name for tool in tools], clock=clock, bus=bus, redact=redact, languages=languages
+            [tool.name for tool in tools],
+            clock=clock,
+            bus=bus,
+            redact=redact,
+            languages=languages,
+            opened_in=language,
+            follows=follows,
         ),
     )

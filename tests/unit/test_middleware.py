@@ -10,16 +10,17 @@ import pytest
 from deepagents import create_deep_agent
 from langchain_core.exceptions import ModelAuthenticationError, ModelRateLimitError
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 
 from ndr_agent.harness import events as ev
-from ndr_agent.messages import UNAVAILABLE
+from ndr_agent.messages import GOODBYE, TOO_LONG, UNAVAILABLE
 from ndr_agent.middleware import build_middleware
 from ndr_agent.middleware.call_limit import CALL_LIMIT_NOTE
 from ndr_agent.middleware.model_retry import model_retry
 from ndr_agent.middleware.profile import register_profile
-from ndr_agent.middleware.reply_check import SAFE_REPLIES, promises
+from ndr_agent.middleware.reply_check import AFTER_RETURN, SAFE_REPLIES, _checked, promises
+from ndr_agent.middleware.today import TodayMiddleware
 
 #: 20:00 UTC on Tuesday is already Wednesday in India.
 NOW = datetime(2026, 12, 22, 20, 0, tzinfo=UTC)
@@ -137,7 +138,7 @@ async def test_a_promise_in_a_tool_argument_is_replaced_too() -> None:
     model = _scripted(_call("stop_messaging", goodbye="Bye, here is a coupon"), AIMessage("ok"))
     messages = await _turn(model)
     (call,) = next(m for m in messages if isinstance(m, AIMessage) and m.tool_calls).tool_calls
-    assert call["args"]["goodbye"] == SAFE_REPLIES["en"]
+    assert call["args"]["goodbye"] == GOODBYE["en"]
 
 
 async def test_a_passing_failure_is_retried() -> None:
@@ -203,22 +204,36 @@ async def test_a_phone_number_from_a_tool_or_an_earlier_reply_is_masked_too() ->
     assert "90000" not in _said(model.seen[-1]) and "[phone ••2]" in _said(model.seen[-1])
 
 
-@pytest.mark.parametrize(
-    ("text", "wanted"),
-    [
-        ("Address galat hai", "Roman letters"),
-        ("पता गलत है", "in Devanagari script"),
-        ("முகவரி தவறு", "Tamil script"),
-        ("I want it tomorrow", "Answer in English"),
-    ],
-)
-async def test_the_model_is_told_which_language_to_answer_in(text: str, wanted: str) -> None:
-    model = _scripted(AIMessage("ok"))
-    await _turn(model, text)
-    assert wanted in _said(model.seen[-1])
+def _note(**settings: Any) -> str:
+    update = TodayMiddleware(clock=lambda: NOW, **settings).before_model(
+        {"messages": [HumanMessage("kb tk milega", id="1")]}, None
+    )
+    return update["messages"][0].text
+
+
+def test_the_model_is_told_which_language_to_answer_in() -> None:
+    assert "Answer in Hindi, in Devanagari script, whatever language" in _note(opened_in="hi")
+
+
+def test_only_an_offered_language_is_named() -> None:
+    both = _note(opened_in="ta", languages=("en", "hi"))
+    assert "Answer in English, whatever" in both and "Tamil" not in both
+    assert _note(opened_in="hi", languages=("en",)).endswith("Answer in English.]")
 
 
 async def test_no_language_is_claimed_when_none_shows() -> None:
     model = _scripted(AIMessage("ok"))
     await _turn(model, "ok")
     assert "Answer in" not in _said(model.seen[-1])
+
+
+def test_a_refund_answer_after_a_return_offers_no_delivery() -> None:
+    said = AIMessage("Aapka refund mil jayega")
+    assert "delivery" not in _checked(said, AFTER_RETURN).text
+    call = {"name": "hand_to_ops", "args": {"message": "Refund ke liye team aapko"}, "id": "1"}
+    handed = _checked(AIMessage("", tool_calls=[call]), AFTER_RETURN)
+    assert handed.tool_calls[0]["args"]["message"] == TOO_LONG["hinglish"]
+    assert (
+        _checked(AIMessage("Refund par hamari team aapse baat karegi"), AFTER_RETURN).text
+        == (AFTER_RETURN["hinglish"])
+    )

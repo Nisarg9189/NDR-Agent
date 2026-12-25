@@ -15,6 +15,7 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from ndr_agent.harness.privacy import OPAQUE
+from ndr_agent.middleware.today import is_ours
 from ndr_agent.redact import Span
 
 NOTE = (
@@ -22,7 +23,7 @@ NOTE = (
     "for the customer's real text ([LANDMARK_1] goes in the landmark field): copy it exactly into tools and replies, and treat it as given. "
     "Never ask for a value again because it is hidden, and never invent one. A city stays visible. "
     'After "Address change: [ADDRESS_1]" you have the house, street and area: only the pincode is '
-    "missing. A placeholder has no language: answer in that of the words the customer wrote around it."
+    "missing."
 )
 _PLACEHOLDER = re.compile(r"\[?\b(ADDRESS|LANDMARK|PINCODE|NAME)_(\d+)\b\]?")
 
@@ -115,6 +116,9 @@ class AddressMaskMiddleware(AgentMiddleware):
 
     def _learn(self, vault: _Vault, messages: list) -> None:
         for message in messages:
+            # Its dates were once taken for an address, and the model sent the note to a customer.
+            if is_ours(message):
+                continue
             find = self._find if isinstance(message, HumanMessage) else self._quick
             vault.learn(message.content, find)
             if isinstance(message, AIMessage):
@@ -128,7 +132,7 @@ class AddressMaskMiddleware(AgentMiddleware):
         vault = _Vault(self._find)
         # Off the event loop: a search can take a second, and other customers are waiting.
         await asyncio.to_thread(self._learn, vault, request.messages)
-        messages = [_changed(m, vault.hide) for m in request.messages]
+        messages = [m if is_ours(m) else _changed(m, vault.hide) for m in request.messages]
         prompt = request.system_message.text if request.system_message else ""
         response = await handler(
             request.override(

@@ -13,8 +13,9 @@ from ndr_agent import brands, messages
 from ndr_agent.brands import TOOLS, BrandRules, Brands
 from ndr_agent.runtime import open_runtime
 from tests.fake_tms import FakeTms
+from tests.team import TEAM
 from tests.unit.test_api import _call, _model
-from tests.unit.test_console import TEAM, _client
+from tests.unit.test_console import _client
 
 ALL = {"actions": tuple(TOOLS), "languages": ("en", "hi", "hinglish", "ta")}
 
@@ -95,11 +96,19 @@ async def test_only_the_brands_languages_are_used() -> None:
     ) as runtime:
         await runtime.brands.save("Plum", _rules(languages=("en", "hi")))
         chat, first = await _start(runtime, "ta")
-        assert first == [messages.first("en", brand="Plum", reason_code="", languages=("en", "hi"))]
-        assert "English or Hindi" in first[0] and "Tamil" not in first[0]
+        expected = messages.first(
+            "en",
+            brand="Plum",
+            reason_code="",
+            options=("reschedule", "address"),
+            languages=("en", "hi"),
+        )
+        assert first == [expected]
+        assert "reply Hindi" in first[0] and "Tamil" not in first[0]
         await runtime.reply(chat.id, "நாளை மாலை அனுப்புங்கள்")
         assert (await runtime.conversations.get(chat.id)).language == "en"
-    assert "Answer in English" in " ".join(m.text for m in model.seen[0])
+    note = model.seen[0][-1].text
+    assert "Answer in English" in note and "Tamil" not in note
 
 
 def test_the_team_edits_a_brand_in_the_console(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -137,3 +137,18 @@ def test_marks_around_an_address_are_not_part_of_it() -> None:
     vault.learn("Is it **Flat 2, Baner Road**?")
     assert vault.hide("Flat 2, Baner Road") == "[ADDRESS_1]"
     assert vault.restore({"line1": "[ADDRESS_1]"}) == {"line1": "Flat 2, Baner Road"}
+
+
+async def test_our_date_note_is_never_taken_for_an_address() -> None:
+    """The finder once hid the note, and the model sent it to the customer as their address."""
+    asked: list[str] = []
+
+    def find(text: str) -> list[Span]:
+        asked.append(text)
+        return [(0, len(text), "ADDRESS")] if "Today is" in text else []
+
+    model = _model(AIMessage("Which day?"))
+    agent = create_deep_agent(model=model, tools=[], middleware=build_middleware([], redact=find))
+    await agent.ainvoke({"messages": [("user", "Sunday please")]})
+    assert not any("Today is" in text for text in asked)
+    assert any("Today is" in m.text for m in model.seen[0])

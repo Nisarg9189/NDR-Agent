@@ -62,7 +62,6 @@ export interface Inbox {
     needs_person: number;
     cost_inr: number;
     gpu_inr: number;
-    gpu_awake_inr: number;
     cost_per_rescue_inr: number | null;
   };
   conversations: Row[];

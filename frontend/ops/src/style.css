@@ -278,7 +278,6 @@ summary .icon:last-child { width: 1rem; height: 1rem; }
 .banner span { font-size: 1.1rem; }
 .banner b { display: block; margin-top: 0.4rem; font-size: 2.9rem; line-height: 1.1; white-space: nowrap; }
 .banner div + div b { font-size: 2.5rem; font-weight: 600; }
-.banner small { margin-left: 0.6rem; font-size: 1.35rem; font-weight: 400; }
 .card-head { display: flex; justify-content: space-between; align-items: center; }
 .legend { display: flex; gap: 2.2rem; }
 .key::before { content: ""; display: inline-block; width: 0.75rem; height: 0.75rem; margin-right: 0.55rem; border-radius: 50%; }

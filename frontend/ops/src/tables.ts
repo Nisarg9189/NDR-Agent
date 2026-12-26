@@ -71,18 +71,13 @@ function breakdown(title: string, column: string, rows: Row[], key: (row: Row) =
 }
 
 export function reports(data: Inbox, open: (id: string) => void): HTMLElement[] {
-  const { cost_inr: model, gpu_inr: gpu, gpu_awake_inr: awake } = data.metrics;
+  const { cost_inr: model, gpu_inr: gpu } = data.metrics;
   const rupees = (value: number) => `₹${value.toLocaleString("en-IN", { maximumFractionDigits: value < 1000 ? 2 : 0 })}`;
   const banner = el(
     "section",
     "banner",
     el("div", "", el("span", "", "Model cost so far"), el("b", "", rupees(model))),
-    el(
-      "div",
-      "",
-      el("span", "", "GPU cost (model calls only)"),
-      el("b", "", rupees(gpu), el("small", "", `(${rupees(awake)} with start-up and idle time)`)),
-    ),
+    el("div", "", el("span", "", "GPU cost (model calls only)"), el("b", "", rupees(gpu))),
   );
   const rows = data.conversations;
   if (!rows.length) {

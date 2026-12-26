@@ -51,10 +51,16 @@ def _call(name: str, **args: Any) -> AIMessage:
 
 
 def _tomorrow() -> str:
+    """The next day a delivery can be booked for: on a Saturday, Monday."""
     day = datetime.now(UTC) + timedelta(hours=5, minutes=30, days=1)
     if day.weekday() == 6:
         day += timedelta(days=1)
     return day.date().isoformat()
+
+
+def _read_back() -> str:
+    """The agent says the day by its date: "tomorrow" would be wrong on a Saturday."""
+    return f"{_tomorrow()} in the morning, correct?"
 
 
 def _app(model: Scripted, tms: FakeTms) -> TestClient:
@@ -74,7 +80,7 @@ def _say(client: TestClient, conversation: str, text: str) -> list[str]:
 def test_a_customer_picks_a_slot_confirms_and_it_is_in_the_tms() -> None:
     tms, day = FakeTms(), _tomorrow()
     model = _model(
-        AIMessage("Tomorrow morning, correct?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=day, slot="morning"),
         AIMessage("Booked."),
     )
@@ -82,14 +88,12 @@ def test_a_customer_picks_a_slot_confirms_and_it_is_in_the_tms() -> None:
         started = _start(client)
         conversation = started["conversation_id"]
         assert "STOP" in started["messages"][0]["text"] and tms.writes() == []
-        assert _say(client, conversation, "kal subah") == ["Tomorrow morning, correct?"]
+        assert _say(client, conversation, "kal subah") == [_read_back()]
         assert tms.writes() == []
         assert _say(client, conversation, "haan") == ["Booked."]
     assert tms.shipments["DLV0001"]["next_attempt"] == {"date": day, "slot": "morning"}
     history = [m.text for m in model.seen[1] if m.type != "system"]
-    assert (
-        history[0] == OPENING and "kal subah" in history and "Tomorrow morning, correct?" in history
-    )
+    assert history[0] == OPENING and "kal subah" in history and _read_back() in history
     everything = " ".join(m.text for turn in model.seen for m in turn)
     assert "9000000001" not in everything and "old" not in everything.split()
 
@@ -260,7 +264,7 @@ def test_the_cost_route_reports_totals() -> None:
 def test_the_timeline_shows_what_happened_to_a_shipment(monkeypatch: pytest.MonkeyPatch) -> None:
     set_sign_in(monkeypatch)
     model = _model(
-        AIMessage("Tomorrow morning?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
         AIMessage("Booked."),
     )
@@ -306,7 +310,7 @@ def test_the_feed_needs_a_key() -> None:
 
 async def test_the_next_turn_sees_the_tool_calls_and_results_of_the_last() -> None:
     model = _model(
-        AIMessage("Tomorrow morning?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
         AIMessage("Booked."),
         AIMessage("It is booked already."),

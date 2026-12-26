@@ -17,7 +17,7 @@ from ndr_agent.api import create_app
 from ndr_agent.runtime import Runtime, open_runtime
 from tests.fake_tms import FakeTms
 from tests.team import set_sign_in, sign_in
-from tests.unit.test_api import Scripted, _call, _tomorrow
+from tests.unit.test_api import Scripted, _call, _read_back, _tomorrow
 
 
 class ManyCustomers(FakeTms):
@@ -34,10 +34,10 @@ class Agent(Scripted):
     """Asks, and books on the customer's second message; the same for any number of chats."""
 
     def _generate(self, messages: Any, *args: Any, **kwargs: Any) -> ChatResult:
-        answer = AIMessage("Tomorrow morning?")
+        answer = AIMessage(_read_back())
         if messages[-1].type == "tool":
             answer = AIMessage("Booked.")
-        elif any(m.type == "ai" and "Tomorrow morning?" in m.text for m in messages):
+        elif any(m.type == "ai" and _read_back() in m.text for m in messages):
             answer = _call("reschedule", date_iso=_tomorrow(), slot="morning")
         return ChatResult(generations=[ChatGeneration(message=answer)])
 

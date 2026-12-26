@@ -13,6 +13,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
+from ndr_agent import onnx_model
 from ndr_agent.redact import Span, without_city
 
 #: How likely a token has to be part of an address. Low, to miss less.
@@ -26,7 +27,6 @@ class SecondMasker:
 
     def __init__(self, folder: str | Path, first: Callable[[str], list[Span]]) -> None:
         import numpy as np
-        import onnxruntime as ort
         from tokenizers import Tokenizer
 
         folder = Path(folder)
@@ -35,9 +35,7 @@ class SecondMasker:
         self._tokenizer = Tokenizer.from_file(str(folder / "tokenizer.json"))
         config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
         self._address = [i for i, tag in enumerate(config["tags"]) if tag.endswith("-ADDRESS")]
-        self._session = ort.InferenceSession(
-            str(folder / "model_q4e.onnx"), providers=["CPUExecutionProvider"]
-        )
+        self._session = onnx_model.load(folder / "model_q4e.onnx")
         self._cached = functools.lru_cache(maxsize=4096)(self._find)
 
     def __call__(self, text: str) -> list[Span]:

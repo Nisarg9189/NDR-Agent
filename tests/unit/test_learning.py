@@ -15,7 +15,7 @@ from ndr_agent.harness.meter import cost_of
 from ndr_agent.lead import LEARNING_MODEL
 from ndr_agent.runtime import open_runtime
 from tests.fake_tms import FakeTms
-from tests.unit.test_api import Scripted, _call, _tomorrow
+from tests.unit.test_api import Scripted, _call, _read_back, _tomorrow
 
 SKILL = "customer_not_reachable"
 NOTE = "A morning slot was offered first and accepted"
@@ -43,7 +43,7 @@ async def test_one_conversation_s_notes_reach_the_next_prompt() -> None:
     tms, store = FakeTms(), InMemoryStore()
     env = {"NDR_PHONE_SECRET": "s", "NDR_LEARNING": "1"}
     model = _model(
-        AIMessage("Tomorrow morning?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
         AIMessage("Booked."),
         AIMessage("Which day?"),
@@ -71,7 +71,7 @@ async def test_one_conversation_s_notes_reach_the_next_prompt() -> None:
 async def test_the_reply_does_not_wait_for_the_review() -> None:
     env = {"NDR_PHONE_SECRET": "s", "NDR_LEARNING": "1"}
     model = _model(
-        AIMessage("Tomorrow morning?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
         AIMessage("Booked."),
     )
@@ -113,7 +113,7 @@ async def test_the_notes_are_written_by_their_own_cheaper_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     lead = _model(
-        AIMessage("Tomorrow morning?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
         AIMessage("Booked."),
     )

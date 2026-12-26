@@ -13,7 +13,7 @@ from ndr_agent.adapters.tms import LIVE_RESERVE
 from ndr_agent.rescue import REMIND
 from ndr_agent.runtime import Runtime, open_runtime
 from tests.fake_tms import FakeTms
-from tests.unit.test_api import _call, _model, _tomorrow
+from tests.unit.test_api import _call, _model, _read_back, _tomorrow
 
 SHIPMENT = "/v1/shipments/DLV0001"
 
@@ -32,7 +32,7 @@ def _runtime(tms: FakeTms, *script: Any) -> Any:
 
 def _booking() -> tuple[Any, ...]:
     return (
-        AIMessage("Tomorrow morning?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
         AIMessage("Booked."),
     )

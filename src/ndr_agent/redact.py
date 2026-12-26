@@ -16,6 +16,8 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+from ndr_agent import onnx_model
+
 #: (start, end, "ADDRESS", "LANDMARK", "PINCODE" or "NAME").
 Span = tuple[int, int, str]
 
@@ -63,7 +65,6 @@ class AddressRedactor:
         landmark: Callable[[str], tuple[int, int] | None] | None = None,
     ) -> None:
         import numpy as np
-        import onnxruntime as ort
         from tokenizers import Tokenizer
 
         folder = Path(folder)
@@ -72,9 +73,7 @@ class AddressRedactor:
         self._tokenizer = Tokenizer.from_file(str(folder / "tokenizer.json"))
         config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
         self._labels = {int(i): label for i, label in config["id2label"].items()}
-        self._session = ort.InferenceSession(
-            str(folder / "model_quantized.onnx"), providers=["CPUExecutionProvider"]
-        )
+        self._session = onnx_model.load(folder / "model_quantized.onnx")
         self._inputs = [i.name for i in self._session.get_inputs()]
         # The whole history is checked on every model call.
         self._cached = functools.lru_cache(maxsize=4096)(self._find)

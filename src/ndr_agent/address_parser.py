@@ -13,13 +13,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from ndr_agent import onnx_model
+
 
 class LandmarkFinder:
     """`finder(text)` gives the landmark's (start, end), or None."""
 
     def __init__(self, folder: str | Path) -> None:
         import numpy as np
-        import onnxruntime as ort
         from tokenizers import Tokenizer
 
         folder = Path(folder)
@@ -27,9 +28,7 @@ class LandmarkFinder:
         self._tokenizer = Tokenizer.from_file(str(folder / "tokenizer.json"))
         config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
         self._labels = {int(i): label for i, label in config["id2label"].items()}
-        self._session = ort.InferenceSession(
-            str(folder / "model_fp16.onnx"), providers=["CPUExecutionProvider"]
-        )
+        self._session = onnx_model.load(folder / "model_fp16.onnx")
         self._inputs = [i.name for i in self._session.get_inputs()]
 
     def __call__(self, text: str) -> tuple[int, int] | None:

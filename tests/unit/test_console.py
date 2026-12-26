@@ -15,7 +15,7 @@ from ndr_agent.console import _expects_cost, _unsaved
 from ndr_agent.rescue import TEAM_RETURNED
 from tests.fake_tms import FakeTms
 from tests.team import TEAM, TeamClient, set_sign_in
-from tests.unit.test_api import _call, _model, _tomorrow
+from tests.unit.test_api import _call, _model, _read_back, _tomorrow
 
 
 def _client(monkeypatch: pytest.MonkeyPatch, *script: Any) -> TestClient:
@@ -36,7 +36,7 @@ def test_a_booked_delivery_shows_in_the_chat_and_the_metrics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     script = (
-        AIMessage("Tomorrow morning?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
         AIMessage("Booked."),
     )
@@ -56,7 +56,7 @@ def test_a_booked_delivery_shows_in_the_chat_and_the_metrics(
 
 def test_taking_over_a_booked_delivery_keeps_it_rescued(monkeypatch: pytest.MonkeyPatch) -> None:
     script = (
-        AIMessage("Tomorrow morning?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
         AIMessage("Booked."),
     )

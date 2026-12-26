@@ -16,7 +16,7 @@ from ndr_agent.messages import reminder
 from ndr_agent.rescue import HAND_OVER, REMIND
 from ndr_agent.runtime import Runtime, open_runtime
 from tests.fake_tms import FakeTms
-from tests.unit.test_api import _call, _model, _tomorrow
+from tests.unit.test_api import _call, _model, _read_back, _tomorrow
 
 ENV = {"NDR_PHONE_SECRET": "s", "NDR_TMS_KEY": "k"}
 
@@ -67,7 +67,7 @@ async def test_a_customer_who_stops_halfway_is_reminded_once_and_then_handed_ove
 
 async def test_no_reminder_once_the_delivery_is_booked() -> None:
     script = (
-        AIMessage("Tomorrow morning?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
         AIMessage("Booked."),
         AIMessage("You are welcome."),

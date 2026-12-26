@@ -15,7 +15,7 @@ from ndr_agent.console import _summary
 from ndr_agent.rescue import PENDING
 from ndr_agent.runtime import Runtime, open_runtime
 from tests.fake_tms import FakeTms
-from tests.unit.test_api import _app, _call, _model, _say, _start, _tomorrow
+from tests.unit.test_api import _app, _call, _model, _read_back, _say, _start, _tomorrow
 
 NDR = {
     "ndr_id": "N1",
@@ -73,7 +73,7 @@ async def test_a_second_failure_stays_with_the_person_who_took_over() -> None:
 
 async def test_a_booking_counts_only_for_the_chat_that_made_it() -> None:
     script = [
-        AIMessage("Tomorrow morning?"),
+        AIMessage(_read_back()),
         _call("reschedule", date_iso=_tomorrow(), slot="morning"),
         AIMessage("Booked."),
     ]

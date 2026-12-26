@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import logging
+
+import httpx
 import pytest
 
 from ndr_agent.adapters.tms import (
@@ -83,6 +86,24 @@ async def test_a_failed_write_ends_up_applied_exactly_once(fault: str) -> None:
     events = [e["event"] for e in tms.shipments[AWB]["timeline"]]
     assert events.count("REATTEMPT_SCHEDULED") == 1
     assert len(tms.writes()) == (1 if fault == "lost" else 2)
+
+
+async def test_a_write_outlasts_a_few_seconds_of_errors(caplog: pytest.LogCaptureFixture) -> None:
+    tms, clock = FakeTms(), Clock()
+
+    def down_at_first(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and clock.now < 1005:
+            return httpx.Response(503)
+        return tms._handle(request)
+
+    client = _client(tms, clock)
+    client._http = httpx.AsyncClient(
+        base_url="http://tms", transport=httpx.MockTransport(down_at_first)
+    )
+    with caplog.at_level(logging.WARNING):
+        assert await _run(client.confirm_rto(AWB, "asked for it")) == "done"
+    assert len(tms.writes()) == 1 and clock.now < 1010
+    assert "attempt 1 failed: POST /v1/shipments/DLV0001/rto: 503" in caplog.text
 
 
 async def test_a_write_already_in_the_tms_is_not_sent() -> None:

@@ -131,6 +131,7 @@ class Learning:
     async def drain(self) -> None:
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            await asyncio.sleep(0)  # as in `EventBus.drain`
 
     async def _review(
         self,

@@ -19,12 +19,13 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from ndr_agent import messages
 from ndr_agent.adapters.channel import Channel
-from ndr_agent.adapters.conversations import Conversation, ConversationStore
+from ndr_agent.adapters.conversations import Conversation, ConversationStore, Sender
 from ndr_agent.adapters.tms import LIVE_RESERVE, TmsClient, TmsError
 from ndr_agent.brands import BrandRules, Brands
 from ndr_agent.changes import FINISHED, NOT_CONFIRMED, RETURNED, ShipmentChanges, TeamChange
 from ndr_agent.harness import events as ev
 from ndr_agent.harness.protocols import Waker, WakeTarget
+from ndr_agent.later import OPT_OUT, SAVE, LaterSaves, Plan, Unsaved
 from ndr_agent.lead import build_lead
 from ndr_agent.learning import OUTCOMES, Learning
 from ndr_agent.redact import Span
@@ -52,10 +53,9 @@ MESSAGE_LIMIT = 30
 TEAM_DID = """
 ## Done by our team in this chat
 
-A person had this chat for a while and already saved this in the TMS; the last line of a kind counts.
-Do not do it again, and tell the customer about it if they ask. That person is done and gave the
-chat back to you: do not say that our team will talk to them or contact them, unless you call
-hand_to_ops now.
+This is saved in the TMS, also if a tool said NOT CONFIRMED before; the last line of a kind counts.
+Do not do it again, and tell the customer it is done if they ask. Our team is finished and you have
+the chat: do not say that our team will confirm it or contact them, unless you call hand_to_ops now.
 
 {did}"""
 #: Without it the agent went on to offer what the first message lists.
@@ -103,6 +103,10 @@ class Rescue:
         self._waker = waker
         self._clock = clock
         self._changes = ShipmentChanges(tms, clock=clock, note=note)
+        self._later = LaterSaves(
+            store, waker, conversations, clock=clock, note=note, key=tms.key_id
+        )
+        self._changes.later = self._later
         self._tools = build_tms_tools(
             tms, conversations, channel, clock=clock, note=note, changes=self._changes
         )
@@ -179,6 +183,7 @@ class Rescue:
             elif old.status == "human":
                 return old  # the delivery failed again while the team is already talking to them
             await self._cancel(old.id)
+            await self._later.drop(old.id)
             if old.status != "closed":
                 self._note(awb, "closed", "a newer chat replaced it")
             await self._conversations.update(
@@ -314,6 +319,7 @@ class Rescue:
             if conversation.status == "closed":
                 return
             await self._cancel(conversation_id)
+            await self._later.drop(conversation_id)
             await self._conversations.update(conversation_id, status="closed")
             self._note(conversation.awb, "closed", "closed in the console")
 
@@ -324,6 +330,8 @@ class Rescue:
     async def due(self, conversation_id: str, kind: str) -> None:
         """The waker's delivery: one reminder, then the conversation goes to ops. A shipment that
         finished meanwhile closes the conversation without a message."""
+        if kind == SAVE:
+            return await self._save_again(conversation_id)
         conversation = await self._conversations.get(conversation_id)
         if conversation.status != "open":
             return
@@ -367,15 +375,78 @@ class Rescue:
         await self._conversations.opt_out(conversation.id)
         await self._conversations.update(conversation.id, status="closed")
         self._note(conversation.awb, "opted_out", "STOP")
-        write = self._tms.opt_out(conversation.awb)
+        async with self._changes.lock(conversation.awb):
+            await self._changes.opt_out(conversation.awb)
+
+    async def _save_again(self, conversation_id: str) -> None:
+        """The waker's delivery: try what the TMS could not save, and tell the customer."""
+        conversation = await self._conversations.get(conversation_id)
+        if (unsaved := await self._later.get(conversation_id)) is None:
+            return
+        if why := self._give_up(unsaved):
+            for plan in unsaved.plans:
+                await self._later.settle(conversation_id, plan)
+            self._note(conversation.awb, "save_stopped", why)
+            return
+        # Read before taking the locks: with the TMS down this is slow, and the customer may write.
+        await self._tms.quiet()
         try:
-            await write.submit()
-            while (progress := await write.poll()).state == "running":
-                pass
-            self._note(conversation.awb, "tms.optout", progress.state)
-        except TmsError as error:
-            self._note(conversation.awb, "tms.optout", "not confirmed")
-            _LOGGER.warning("[rescue] TMS opt-out not recorded: %s", type(error).__name__)
+            await self._tms.shipment(conversation.awb, reserve=LIVE_RESERVE)
+        except TmsError:
+            await self._try_later(conversation_id)
+            return
+        async with self._lock(conversation_id):
+            # In the order they were made. The customer may have changed their mind meanwhile.
+            unsaved = await self._later.get(conversation_id)
+            for plan in unsaved.plans if unsaved else ():
+                if not await self._save_one(conversation_id, plan):
+                    break
+
+    def _give_up(self, unsaved: Unsaved) -> str:
+        if not self._later.ours(unsaved):
+            return "the app restarted without this chat's TMS key"
+        return "the TMS did not work for hours" if self._later.expired(unsaved) else ""
+
+    async def _try_later(self, conversation_id: str) -> None:
+        async with self._lock(conversation_id):
+            if (unsaved := await self._later.get(conversation_id)) is not None:
+                await self._later.again(conversation_id, unsaved)
+
+    async def _save_one(self, conversation_id: str, plan: Plan) -> bool:
+        """False if the TMS still cannot save, so trying the next one is no use."""
+        conversation = await self._conversations.get(conversation_id)
+        if conversation.status == "human" and not plan.team and plan.action != OPT_OUT:
+            since = await self._conversations.messages(conversation_id, after=plan.seq)
+            if any(message.sender != "agent" for message in since):
+                await self._later.settle(conversation_id, plan)
+                self._note(conversation.awb, "save_stopped", "a person went on with the chat")
+                return True
+        async with self._changes.lock(conversation.awb):
+            result = await self._changes.again(conversation.awb, plan)
+            if result.startswith(NOT_CONFIRMED):
+                if (unsaved := await self._later.get(conversation_id)) is not None:
+                    await self._later.again(conversation_id, unsaved)
+                return False
+            await self._later.settle(conversation_id, plan)
+        if not result.startswith("DONE"):
+            why = result.partition(": ")[2].partition(". ")[0].rstrip(".")
+            self._note(conversation.awb, "save_stopped", why)
+            return True
+        self._details.pop(conversation.awb, None)  # the city or payment may have changed
+        if plan.action != OPT_OUT:
+            # Its own message was not enough: asked about it, the agent said it was still waiting.
+            did = f"{conversation.team_did}- {result.removeprefix('DONE: ')}\n"
+            await self._conversations.update(conversation_id, team_did=did)
+            told = messages.by_team(
+                conversation.language,
+                plan.action,
+                date_iso=plan.args.get("date", ""),
+                slot=plan.args.get("slot", ""),
+            )
+            # The agent is silent once a person has the chat.
+            sender: Sender = "ops" if conversation.status == "human" else "agent"
+            await self._channel.send(conversation_id, told, sender=sender)
+        return True
 
     async def _answer(self, conversation: Conversation, rules: BrandRules) -> bool:
         """Answer the customer. True if they should get no reminder: a change is saved, now or
@@ -528,6 +599,7 @@ class Rescue:
     async def forget(self, conversation_id: str) -> None:
         """Drop what is kept beside the conversation, once it is deleted."""
         await self._cancel(conversation_id)
+        await self._later.forget(conversation_id)
         for namespace in (SEEN, REMINDED):
             await self._store.adelete(namespace, conversation_id)
 

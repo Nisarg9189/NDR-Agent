@@ -50,6 +50,7 @@ class LocalHelpers:
         """Wait for the helpers already started (shutdown, tests)."""
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            await asyncio.sleep(0)  # as in `EventBus.drain`
 
     def _spawn(self, thread_id: str, brief: str) -> tuple[str, asyncio.Task[HelperResult]]:
         task_id = f"t-{uuid.uuid4().hex[:6]}"

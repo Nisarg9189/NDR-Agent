@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from ndr_agent.adapters.conversations import Conversation, Message
 from ndr_agent.adapters.tms import TmsError
 from ndr_agent.brands import BrandRules, BrandSettings
-from ndr_agent.changes import NOT_CONFIRMED, TeamChange
+from ndr_agent.changes import NOT_CONFIRMED, ROUTE, STILL_TRYING, TeamChange
 from ndr_agent.costs import Spend
 from ndr_agent.demo import DemoStatus
 from ndr_agent.harness.privacy import mask_text
@@ -185,7 +185,7 @@ async def _read(runtime: Any, conversation: Conversation) -> tuple[Row, list[Mes
         created_at=conversation.created_at,
         updated_at=messages[-1].at if messages else conversation.created_at,
         resolved_after_seconds=resolved_after,
-        handoff="change not confirmed"
+        handoff=("saving again" if _trying(events) else "change not confirmed")
         if unsaved
         else (handoffs[-1] if handoffs and state == "needs_person" else ""),
         customer_messages=sum(m.sender == "customer" for m in messages),
@@ -240,6 +240,11 @@ class _Summaries:
 
 def _for_people(result: str) -> str:
     """Why a change was not saved, without what follows for the model."""
+    if result.endswith(STILL_TRYING):
+        return (
+            "The TMS cannot save this now. We keep trying for some hours, and the customer gets a "
+            "message once it is saved."
+        )
     if result == NOT_CONFIRMED:
         return "The TMS has not confirmed this change. Check the shipment before you try again."
     why = result.partition(": ")[2].partition(". ")[0].rstrip(".")
@@ -248,10 +253,21 @@ def _for_people(result: str) -> str:
 
 def _unsaved(events: list) -> bool:
     """A change the customer was told we will confirm, and that was not saved since."""
-    latest = {e.label: e.text for e in events if e.label.startswith("tms.")}
+    latest: dict[str, str] = {}
+    for event in events:
+        if event.label.startswith("tms."):
+            latest[event.label] = event.text
+        elif event.label == "save_dropped":  # they chose something else
+            latest.pop(f"tms.{ROUTE[event.text]}", None)
     return any(e.label == "needs_check" for e in events) or any(
         text.startswith("NOT CONFIRMED") for text in latest.values()
     )
+
+
+def _trying(events: list) -> bool:
+    """Whether the app still tries to save it."""
+    last = [e.label for e in events if e.label in ("save_later", "save_stopped")]
+    return last[-1:] == ["save_later"]
 
 
 def _expects_cost(messages: list[Message]) -> bool:

@@ -221,6 +221,18 @@ def build_tms_tools(
             result = await changes.opt_out(conversation.awb)
         return f"{result} Say nothing more."
 
+    async def cancel_unsaved_change(runtime: ToolRuntime) -> str:
+        """Only after a tool answered NOT CONFIRMED: the customer takes back what they had agreed
+        to, before it was saved. Not needed when they choose something else instead."""
+        try:
+            conversation = await current(runtime)
+        except Refused as refusal:
+            return str(refusal)
+        async with changes.lock(conversation.awb):
+            if changes.later and await changes.later.drop(conversation.id):
+                return "DONE: that change will not be saved. Ask what they would like instead."
+        return "REFUSED: no change is waiting to be saved."
+
     async def customer_upset(runtime: ToolRuntime) -> str:
         """The customer is abusive or angry at being contacted. Call this before you answer them,
         and do as it says."""
@@ -263,6 +275,7 @@ def build_tms_tools(
             add_landmark,
             switch_to_prepaid,
             confirm_return,
+            cancel_unsaved_change,
             stop_messaging,
             customer_upset,
             hand_to_ops,

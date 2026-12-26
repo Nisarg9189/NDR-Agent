@@ -10,12 +10,13 @@ import asyncio
 import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
-from typing import Literal
+from typing import Literal, cast
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ndr_agent.adapters.tms import ShipmentWrite, TmsClient, TmsError
+from ndr_agent.later import OPT_OUT, LaterSaves, Plan
 from ndr_agent.redact import CITIES, city_at_end
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -47,6 +48,20 @@ NOT_CONFIRMED = (
     "NOT CONFIRMED: the TMS has not shown this change. Do not tell the customer it is done; say "
     "our team will confirm it."
 )
+#: Added when it is kept (`later.py`).
+STILL_TRYING = (
+    " It is tried again on its own for some hours, and the customer gets a message once it is "
+    "saved. Only if they no longer want it, call cancel_unsaved_change."
+)
+#: Each change's TMS route, which is its name in the timeline.
+ROUTE = {
+    "reschedule": "reattempt",
+    "address": "address",
+    "landmark": "address",
+    "prepaid": "payment-mode",
+    "return": "rto",
+    OPT_OUT: "opt-out",
+}
 
 
 #: Shipment statuses after which nothing may be changed. The sandbox never reports DELIVERED; it is
@@ -125,6 +140,8 @@ class ShipmentChanges:
         self._clock = clock
         self._note = note
         self._locks: dict[str, asyncio.Lock] = {}
+        #: Keeps what the TMS could not save. Without it, only the team is told.
+        self.later: LaterSaves | None = None
 
     def lock(self, awb: str) -> asyncio.Lock:
         """Hold it for a change: the model may call two tools at once."""
@@ -157,55 +174,30 @@ class ShipmentChanges:
             raise Refused(f"REFUSED: we do not deliver to pincode {pincode}. Ask for another.")
 
     async def reschedule(self, awb: str, day: date, slot: Slot, *, team: bool = False) -> str:
-        write = self._tms.reschedule(awb, day.isoformat(), slot)
-        return await self._run(write, f"delivery booked for {day} in the {slot}.", team=team)
+        return await self._save(
+            awb, Plan("reschedule", {"date": day.isoformat(), "slot": slot}, team)
+        )
 
     async def address(
         self, awb: str, line1: str, city: str, pincode: str, landmark: str, *, team: bool = False
     ) -> str:
-        await self.serviceable(pincode)
-        line1, landmark = tidy_address(line1, landmark)
-        line1, named = city_at_end(line1)
-        city = CITIES.get(city.lower(), city)
-        if named and named != city:
-            raise Refused(
-                f"REFUSED: line1 ends with the city {named}, but city is {city}. Send {named} as "
-                "the city if that is where the customer wants it, or ask them."
-            )
-        # A mistyped pincode has been filed in both of these before.
-        if LONG_NUMBER.search(line1):
-            raise Refused(
-                "REFUSED: line1 holds a long number, which looks like a pincode. Send line1 "
-                "again without it."
-            )
-        if landmark and not any(character.isalpha() for character in landmark):
-            raise Refused(
-                "REFUSED: a landmark is a place, not a number. Send the place the customer named, "
-                "and keep it out of line1; leave landmark empty if they named none."
-            )
-        write = self._tms.update_address(
-            awb, line1=line1, city=city, pincode=pincode, landmark=landmark
+        return await self._save(
+            awb, Plan("address", _checked(line1, city, pincode, landmark), team)
         )
-        return await self._run(write, "the address is updated.", team=team)
 
     async def landmark(self, awb: str, landmark: str, *, team: bool = False) -> str:
         """Added to the address already on the order."""
-        now = (await self._tms.shipment(awb))["address"]
-        return await self.address(
-            awb, now["line1"], now["city"], now["pincode"], landmark, team=team
-        )
+        return await self._save(awb, Plan("landmark", {"landmark": landmark}, team))
 
     async def prepaid(self, awb: str, *, team: bool = False) -> str:
-        write = self._tms.switch_to_prepaid(awb)
-        return await self._run(write, "a payment link is on its way.", team=team)
+        return await self._save(awb, Plan("prepaid", team=team))
 
     async def give_back(self, awb: str, reason: str, *, team: bool = False) -> str:
-        write = self._tms.confirm_rto(awb, reason)
-        return await self._run(write, RETURNED, team=team)
+        return await self._save(awb, Plan("return", {"reason": reason}, team))
 
     async def opt_out(self, awb: str) -> str:
         """Sent whatever the shipment's status: an opt-out must not wait."""
-        return await self._run(self._tms.opt_out(awb), "the customer is opted out.", always=True)
+        return await self._save(awb, Plan(OPT_OUT))
 
     async def by_team(self, awb: str, change: TeamChange) -> str:
         """A person's change. No yes is looked for in the chat: they spoke to the customer."""
@@ -225,33 +217,91 @@ class ShipmentChanges:
                 return await self.give_back(awb, "Confirmed by our team", team=True)
             except Refused as refusal:
                 return str(refusal)
-            except TmsError:
-                return self.unsure(awb, "address")
+
+    async def again(self, awb: str, plan: Plan) -> str:
+        """One more try at a change that could not be saved. Hold the lock."""
+        try:
+            return await self._save(awb, plan, again=True)
+        except Refused as refusal:
+            return str(refusal)
 
     def unsure(self, awb: str, action: str) -> str:
-        """The TMS failed before the write could be tried. Noted, so the team is told."""
+        """The TMS failed before we knew what to write. Noted, so the team is told."""
         self._note(awb, f"tms.{action}", NOT_CONFIRMED)
         return NOT_CONFIRMED
 
-    async def _run(
-        self, write: ShipmentWrite, done: str, *, always: bool = False, team: bool = False
-    ) -> str:
-        awb, action = write.key.split(":")[:2]
-        result = ("" if always else await self._blocked(awb, write)) or await _attempt(write, done)
-        noted = result.replace("DONE:", BY_TEAM, 1) if team else result
-        self._note(awb, f"tms.{action}", noted)
+    async def _save(self, awb: str, plan: Plan, *, again: bool = False) -> str:
+        try:
+            write, done = await self._write(awb, plan)
+            if again:
+                write.max_attempts = 1  # the next try is minutes away, and customers are waiting
+            blocked = "" if plan.action == OPT_OUT else await self._blocked(awb, write)
+            result = blocked or await _attempt(write, done)
+        except TmsError:
+            result = NOT_CONFIRMED
+        saved = result.startswith("DONE")
+        if again and not saved:
+            return result  # the timeline has it already
+        noted = result.replace("DONE:", BY_TEAM, 1) if plan.team else result
+        self._note(awb, f"tms.{ROUTE[plan.action]}", noted)
+        if self.later and not again:
+            if saved:
+                await self.later.replaced(awb, plan)
+            elif result == NOT_CONFIRMED and await self.later.keep(awb, plan):
+                result += STILL_TRYING
         return result
 
+    async def _write(self, awb: str, plan: Plan) -> tuple[ShipmentWrite, str]:
+        """The write and what is true once it is done."""
+        args = plan.args
+        if plan.action == "reschedule":
+            slot = cast(Slot, args["slot"])
+            day = self.day(args["date"], slot)  # by a later try, the slot may be over
+            write = self._tms.reschedule(awb, day.isoformat(), slot)
+            return write, f"delivery booked for {day} in the {slot}."
+        if plan.action == "prepaid":
+            return self._tms.switch_to_prepaid(awb), "a payment link is on its way."
+        if plan.action == "return":
+            return self._tms.confirm_rto(awb, args["reason"]), RETURNED
+        if plan.action == OPT_OUT:
+            return self._tms.opt_out(awb), "the customer is opted out."
+        if plan.action == "landmark":
+            now = (await self._tms.shipment(awb))["address"]
+            args = _checked(now["line1"], now["city"], now["pincode"], args["landmark"])
+        await self.serviceable(args["pincode"])
+        return self._tms.update_address(awb, **args), "the address is updated."
+
     async def _blocked(self, awb: str, write: ShipmentWrite) -> str:
-        """Why the shipment can no longer be changed, or why we cannot tell; empty if it can."""
-        try:
-            shipment = await self._tms.shipment(awb)
-        except TmsError:
-            return NOT_CONFIRMED
+        """Why the shipment can no longer be changed; empty if it can."""
+        shipment = await self._tms.shipment(awb)
         if why := FINISHED.get(str(shipment.get("status"))):
             return f"REFUSED: {why}. Tell the customer, and hand over if they disagree."
         write.start_from(shipment)
         return ""
+
+
+def _checked(line1: str, city: str, pincode: str, landmark: str) -> dict[str, str]:
+    """An address as the TMS should have it, or `Refused`."""
+    line1, landmark = tidy_address(line1, landmark)
+    line1, named = city_at_end(line1)
+    city = CITIES.get(city.lower(), city)
+    if named and named != city:
+        raise Refused(
+            f"REFUSED: line1 ends with the city {named}, but city is {city}. Send {named} as "
+            "the city if that is where the customer wants it, or ask them."
+        )
+    # A mistyped pincode has been filed in both of these before.
+    if LONG_NUMBER.search(line1):
+        raise Refused(
+            "REFUSED: line1 holds a long number, which looks like a pincode. Send line1 "
+            "again without it."
+        )
+    if landmark and not any(character.isalpha() for character in landmark):
+        raise Refused(
+            "REFUSED: a landmark is a place, not a number. Send the place the customer named, "
+            "and keep it out of line1; leave landmark empty if they named none."
+        )
+    return {"line1": line1, "city": city, "pincode": pincode, "landmark": landmark}
 
 
 async def _attempt(write: ShipmentWrite, done: str) -> str:

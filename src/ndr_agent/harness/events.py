@@ -170,6 +170,9 @@ class EventBus:
         """Wait for the async subscribers already started (tests, shutdown)."""
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            # Finished tasks are forgotten in the loop's next round. Gathering them does not wait for
+            # it, so without this the loop never ran again and the whole app froze.
+            await asyncio.sleep(0)
 
     def clear(self) -> None:
         """Drop every subscriber (tests)."""

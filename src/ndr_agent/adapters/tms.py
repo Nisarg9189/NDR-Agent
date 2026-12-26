@@ -113,6 +113,7 @@ class ShipmentWrite(ConfirmedWrite):
         apply: Callable[[], Awaitable[None]],
         read: Callable[[], Awaitable[dict[str, Any]]],
         applied: Callable[[dict[str, Any]], bool],
+        pause: Callable[[int], Awaitable[None]],
     ) -> None:
         self._known: dict[str, Any] | None = None
 
@@ -120,7 +121,7 @@ class ShipmentWrite(ConfirmedWrite):
             known, self._known = self._known, None
             return applied(await read() if known is None else known)
 
-        super().__init__(key, apply=apply, is_applied=is_applied)
+        super().__init__(key, apply=apply, is_applied=is_applied, pause=pause)
 
     def start_from(self, shipment: dict[str, Any]) -> None:
         self._known = shipment
@@ -143,6 +144,8 @@ class TmsClient:
             timeout=10.0,
             transport=transport,
         )
+        #: Tells two keys apart without holding one.
+        self.key_id = hashlib.sha256(api_key.encode()).hexdigest()[:16]
         #: Whether the last request got an answer; `None` before the first one.
         self.reachable: bool | None = None
         #: When `reachable` was last learned, as a Unix time.
@@ -264,7 +267,12 @@ class TmsClient:
         async def apply() -> None:
             await self._request("POST", path, body=body, headers={"Idempotency-Key": key})
 
-        return ShipmentWrite(key, apply=apply, read=lambda: self.shipment(awb), applied=applied)
+        async def pause(attempt: int) -> None:
+            await self._sleep(min(4.0, 0.5 * 2 ** (attempt - 1)))
+
+        return ShipmentWrite(
+            key, apply=apply, read=lambda: self.shipment(awb), applied=applied, pause=pause
+        )
 
     # -- the wire -----------------------------------------------------------------------------
 

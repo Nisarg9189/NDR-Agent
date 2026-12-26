@@ -38,6 +38,7 @@ const HANDOFFS: Record<string, string> = {
   "taken over in the console": "Taken over",
   "shipment status unreadable": "Status unreadable",
   "change not confirmed": "Check the change in TMS",
+  "saving again": "TMS cannot save yet, trying again",
   "the agent could not finish": "Agent could not finish",
 };
 
@@ -49,6 +50,9 @@ const ACTIONS: Record<string, string> = {
   customer_upset: "Upset, offered a person",
   opted_out: "Customer opted out",
   closed: "Chat closed",
+  save_later: "Trying again until the TMS saves it",
+  save_dropped: "Unsaved change no longer wanted",
+  save_stopped: "Stopped trying to save",
   ndr_received: "Delivery failed",
   "tms.reattempt": "New delivery",
   "tms.address": "Address",
@@ -66,6 +70,7 @@ function describe({ action, detail }: Detail["actions"][number]): { label: strin
     return { label: `${label} — ${HANDOFFS[detail] ?? (detail || "No reason given")}`, kind: "team" };
   }
   if (action === "handed_to_agent") return { label, kind: "team" };
+  if (action === "save_stopped") return { label: detail ? `${label}: ${detail}` : label, kind: "bad" };
   if (action === "needs_check") return { label: "Change to check in TMS", kind: "bad" };
   if (!action.startsWith("tms.")) return { label, kind: "good" };
   const done = detail.startsWith("DONE") || detail === "done";

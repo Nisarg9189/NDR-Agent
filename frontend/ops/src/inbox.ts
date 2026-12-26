@@ -257,6 +257,7 @@ function board(root: HTMLElement, token: string): () => void {
     for (const value of new Set(values)) if (value && !have.has(value)) select.add(new Option(label(value), value));
   }
 
+  const LOST = "Could not reach the server. Trying again.";
   function failed(error: unknown) {
     if (error instanceof ApiError && error.status === 401) return leave();
     const code = error instanceof ApiError ? error.code : "";
@@ -267,7 +268,9 @@ function board(root: HTMLElement, token: string): () => void {
           ? "This customer asked for no more messages."
           : code === "MESSAGE_LIMIT"
             ? "This customer has used all the messages the agent may answer, so a person has to go on."
-          : "Could not reach the server. Trying again.";
+            : code === "TMS_UNAVAILABLE"
+              ? "The TMS is not answering, so this cannot be done now. Try again in a few minutes."
+              : LOST;
   }
 
   async function open(id: string) {
@@ -282,6 +285,7 @@ function board(root: HTMLElement, token: string): () => void {
   async function refresh() {
     try {
       data = await api.inbox();
+      if (notice.textContent === LOST) notice.textContent = "";
       // A reset may have deleted the chat that was open.
       if (!data.conversations.some((r) => r.id === selected)) selected = inTab(filter)[0]?.id ?? "";
       draw();

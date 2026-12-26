@@ -13,8 +13,9 @@ Used by the running app:
 | `meter` | Cost per rescued shipment | G1 |
 | `learning` | Notes per failure reason | M3 |
 
-Tested, but not connected to the app: `workflow`, `wakeups`, `inbox`, `notices`, `policy`, `durable`,
-`cache`, `context`, `tones`.
+Not connected to the app yet: `workflow`, `wakeups`, `inbox`, `notices`, `policy`, `durable`, `cache`,
+`context`, `tones`. All of them have tests. What each could add:
+[future features](../ARCHITECTURE.md#future-features).
 
 ## Rules for the layers above
 

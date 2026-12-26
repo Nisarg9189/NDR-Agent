@@ -25,7 +25,7 @@ Three rules shape the design:
 | [8. Data model](#8-data-model) | What is stored? |
 | [9. Deployment](#9-deployment) | Where does each part run? |
 
-Then: [trade-offs](#trade-offs), [results](#results) and [known limits](#known-limits).
+Then: [trade-offs](#trade-offs), [results](#results) and [future features](#future-features).
 
 ## 1. System context
 
@@ -193,9 +193,10 @@ model reviews what was done and may add up to two notes. Later chats with the sa
 them in their prompt. The review sees the agent's actions and replies with personal data hidden, and never the
 customer's own words.
 
-**In the repository but not used by the app:** `workflow`, `inbox`, `notices`, `policy`, `wakeups`,
+**In the repository but not used by the app yet:** `workflow`, `inbox`, `notices`, `policy`, `wakeups`,
 `durable`, `cache`, `context` and `tones`. They serve an agent with many helpers and long jobs. A
-rescue is one agent and short turns, so connecting them would add moving parts and no benefit.
+rescue today is one agent and short turns, so it does not need them. What each one could add is under
+[future features](#future-features).
 
 ## 4. One customer message
 
@@ -538,3 +539,21 @@ LangSmith puts Gemini at $1.71 for the 300 chats, about ₹159. With 182 deliver
 The three misses: two landmarks were saved inside the address line. That is fixed, and both samples
 passed 10 of 10 when played again. In the third, the agent asked for the slot again after the
 customer's yes. It was right both times it was played again, and the cause is not known.
+
+## Future features
+
+The harness already has the building blocks for these, but **none of them works in the app today**.
+All nine parts have tests of their own. Each still has to be connected to the app and tested there.
+
+| Feature | What it would do | Harness part |
+| --- | --- | --- |
+| Help for hard cases | Run a fixed plan for a parcel that failed many times: check the address, the past attempts and the courier's remark at the same time, then ask the team one question. After a restart it goes on from the last finished step | `workflow` |
+| A supervisor agent for the ops team | Watch all the chats and tell the team only what needs a person. Urgent news goes out at once, and the rest waits for the next update | `inbox`, `policy`, `notices` |
+| Check back later | The supervisor sets its own reminder, such as "look at this parcel again at 5 pm", and picks the case up with its own note | `wakeups` |
+| Long jobs that survive a restart | A long background job, such as a review of a week of chats, goes on from its last saved step after a deploy | `durable` |
+| Choose a brand's tone by example | Write several versions of a brand's messages side by side. The brand's team picks one, and the old one is kept as a backup | `tones` |
+| Lower cost with a Claude model | Reuse the unchanged part of the prompt between calls. These two parts are written for Claude, and the app uses Gemini today | `cache`, `context` |
+
+**What I would build first:** the supervisor agent. The team's time goes to the chats that need a
+person, and this would bring those to them sooner. `tones` comes next, because the console already has
+a page for each brand's tone.

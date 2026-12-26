@@ -159,7 +159,7 @@ that about 2,000 sandbox deliveries are not messaged at once: use **New chat** o
 | Hand-over | Wrote the take-over, change and hand-back flow | An upset customer is offered a person first; the team can change a delivery and give the chat back |
 | Masking | Tested more than ten models on my own messages | Which one to keep, and what to do when the GPU is asleep |
 | Ops console and chat | Built both from designs | Chose the designs; asked for the live demo, brand settings and email login |
-| Testing | Wrote 583 automated tests; ran the 300 samples | Asked for a run through the same routes the judges use |
+| Testing | Wrote 591 automated tests; ran the 300 samples | Asked for a run through the same routes the judges use |
 
 **Where the AI was wrong, and how it was caught**
 

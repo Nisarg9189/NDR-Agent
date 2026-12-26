@@ -49,12 +49,17 @@ class Wakeup:
 
 #: Every check-in this process holds a timer for, by id.
 WAKEUPS: dict[str, Wakeup] = {}
+#: Deletions under way: the loop keeps only a weak reference to a task.
+_DROPS: set[asyncio.Task[None]] = set()
 
 
 async def schedule(wakeup: Wakeup, *, bus: ev.EventBus | None = None) -> None:
     bus = bus or ev.BUS
     WAKEUPS[wakeup.id] = wakeup
     await ledger.save_wakeup(wakeup.store, wakeup.id, wakeup.value())
+    if WAKEUPS.get(wakeup.id) is not wakeup:  # cancelled while it was being saved
+        await ledger.drop_wakeup(wakeup.store, wakeup.id)
+        return
     wakeup.handle = asyncio.get_running_loop().create_task(
         _fire_later(wakeup, bus), name=f"check-in {wakeup.id}"
     )
@@ -90,15 +95,19 @@ def fire(wakeup: Wakeup, *, bus: ev.EventBus | None = None, late: bool = False) 
     )
 
 
-def cancel(wakeup_id: str, thread_id: str) -> bool:
+def cancel(wakeup_id: str, thread_id: str, *, bus: ev.EventBus | None = None) -> bool:
     wakeup = WAKEUPS.get(wakeup_id)
     if wakeup is None or wakeup.thread_id != thread_id:
         return False
     WAKEUPS.pop(wakeup_id, None)
     if wakeup.handle is not None:
         wakeup.handle.cancel()
-    asyncio.get_running_loop().create_task(ledger.drop_wakeup(wakeup.store, wakeup.id))
-    ev.BUS.publish(ev.Event(ev.WAKEUP_CANCELLED, wakeup.thread_id, wakeup.id, label=wakeup.reason))
+    drop = asyncio.get_running_loop().create_task(ledger.drop_wakeup(wakeup.store, wakeup.id))
+    _DROPS.add(drop)
+    drop.add_done_callback(_DROPS.discard)
+    (bus or ev.BUS).publish(
+        ev.Event(ev.WAKEUP_CANCELLED, wakeup.thread_id, wakeup.id, label=wakeup.reason)
+    )
     return True
 
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal, cast
 from zoneinfo import ZoneInfo
@@ -91,6 +91,24 @@ def tidy_address(line1: str, landmark: str) -> tuple[str, str]:
         found = next(filter(None, inside.groups()))
         landmark = f"{found} {landmark}" if landmark not in found else found
     return LEFT_LABEL.sub("", line1), _LABEL_FIRST.sub("", landmark)
+
+
+def said_near(line1: str, landmark: str, said: Iterable[str]) -> tuple[str, str]:
+    """Move the line's last part to the landmark if the customer called it one ("SBI ATM ke paas").
+
+    The LLM at times drops their "near" and leaves the place in the line, where nothing tells it
+    from a street. A line with only a house and one more part is left alone: that part may be the
+    street."""
+    rest, _, last = (part.strip() for part in line1.rpartition(","))
+    if "," not in rest or landmark.casefold() not in ("", last.casefold()):
+        return line1, landmark
+    place = r"\s+".join(map(re.escape, last.split()))
+    near = re.compile(
+        rf"(?:\bnear|\b{_LABEL})[\s:]+(?:the\s+)?{place}(?!\w)"
+        rf"|(?<!\w){place}\s+(?:ke? paa?s|ke saa?mne|के पास|के सामने|அருகில்|பக்கத்தில்)",
+        re.IGNORECASE,
+    )
+    return (rest, last) if any(map(near.search, said)) else (line1, landmark)
 
 
 class TeamChange(BaseModel):

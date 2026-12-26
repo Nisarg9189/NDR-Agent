@@ -23,7 +23,7 @@ from pydantic import Field
 from ndr_agent.adapters.channel import Channel
 from ndr_agent.adapters.conversations import Conversation, ConversationStore
 from ndr_agent.adapters.tms import TmsClient, TmsError
-from ndr_agent.changes import PINCODE, Refused, ShipmentChanges
+from ndr_agent.changes import PINCODE, Refused, ShipmentChanges, said_near
 from ndr_agent.readback import was_read_back
 
 #: What the model passes when the customer says the pincode has not changed. It is not told the old
@@ -152,9 +152,12 @@ def build_tms_tools(
             if not line1.strip() or not city.strip():
                 raise Refused("REFUSED: ask for the house or street and the city.")
             pincode = await given(conversation, pincode)
+            messages = await conversations.messages(conversation.id)
+            said = [m.text for m in messages if m.sender == "customer"]
+            line1, landmark = said_near(line1.strip(), landmark.strip(), said)
             async with changes.lock(conversation.awb):
                 return await changes.address(
-                    conversation.awb, line1.strip(), city.strip(), pincode, landmark.strip()
+                    conversation.awb, line1, city.strip(), pincode, landmark
                 )
         except Refused as refusal:
             return str(refusal)

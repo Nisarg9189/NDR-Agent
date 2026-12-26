@@ -13,7 +13,7 @@ from langgraph.store.memory import InMemoryStore
 from ndr_agent.adapters.channel import StoreChannel
 from ndr_agent.adapters.conversations import ConversationStore
 from ndr_agent.adapters.tms import RateLimiter, TmsClient
-from ndr_agent.changes import IST, NOT_CONFIRMED, open_slots, tidy_address
+from ndr_agent.changes import IST, NOT_CONFIRMED, open_slots, said_near, tidy_address
 from ndr_agent.tools.tms_tools import NOT_OURS, build_tms_tools
 from tests.fake_tms import FakeTms
 
@@ -136,6 +136,39 @@ def test_the_landmark_ends_up_in_its_own_field(
     line1: str, landmark: str, tidy: tuple[str, str]
 ) -> None:
     assert tidy_address(line1, landmark) == tidy
+
+
+@pytest.mark.parametrize(
+    ("line1", "landmark", "said", "moved"),
+    [
+        ("B-17, Green Park, SBI ATM", "", "B-17, Green Park, SBI ATM के पास", True),
+        ("B-17, Green Park, SBI ATM", "", "B-17, Green Park, sbi  atm ke pas, 411001", True),
+        ("B-17, Green Park, SBI ATM", "", "it is near the SBI ATM", True),
+        ("B-17, Green Park, SBI ATM", "", "B-17, Green Park, SBI ATM அருகில்", True),
+        ("B-17, Green Park, SBI ATM", "", "B-17, Green Park, landmark SBI ATM", True),
+        ("B-17, Green Park, SBI ATM", "SBI ATM", "SBI ATM ke paas", True),
+        ("B-17, Green Park, SBI ATM", "", "B-17, Green Park, SBI ATM", False),
+        ("B-17, Green Park, SBI ATM", "City Mall", "near SBI ATM and City Mall", False),
+        ("B-17, Lane 4, MG Road", "", "B-17, Lane 4, MG Road, near SBI ATM", False),
+        ("B-17, MG Road", "", "B-17, near MG Road", False),  # it may be the only street
+        ("SBI ATM", "", "near SBI ATM", False),
+    ],
+)
+def test_a_place_the_customer_called_near_is_the_landmark(
+    line1: str, landmark: str, said: str, moved: bool
+) -> None:
+    expected = ("B-17, Green Park", "SBI ATM") if moved else (line1, landmark)
+    assert said_near(line1, landmark, ["hello", said]) == expected
+
+
+async def test_a_landmark_left_in_the_line_is_saved_as_the_landmark() -> None:
+    rig = await Rig().open()
+    await rig.conversations.add(rig.id, "customer", "Flat 2, Sector 21, Reliance Fresh ke paas")
+    await rig.call(
+        "update_address", line1="Flat 2, Sector 21, Reliance Fresh", city="Pune", pincode="411001"
+    )
+    saved = rig.shipment["address"]
+    assert (saved["line1"], saved["landmark"]) == ("Flat 2, Sector 21", "Reliance Fresh")
 
 
 async def test_a_city_is_saved_by_the_name_the_tms_uses() -> None:

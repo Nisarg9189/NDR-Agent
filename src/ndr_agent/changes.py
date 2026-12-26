@@ -21,6 +21,9 @@ from ndr_agent.redact import CITIES, city_at_end
 IST = ZoneInfo("Asia/Kolkata")
 Slot = Literal["morning", "afternoon", "evening"]
 DAYS_AHEAD = 3
+#: The hour in India from which a slot can no longer be booked for the same day. The brief gives no
+#: hours: these are our assumption. The console has the same ones in `frontend/ops/src/changes.ts`.
+LAST_HOUR: dict[Slot, int] = {"morning": 12, "afternoon": 16, "evening": 20}
 PINCODE = re.compile(r"[1-9]\d{5}")
 #: A pincode, or a mistyped one. House and sector numbers are shorter.
 LONG_NUMBER = re.compile(r"\d{5,}")
@@ -100,10 +103,14 @@ class TeamChange(BaseModel):
         return self
 
 
-def delivery_days(today: date) -> list[date]:
-    """The days the TMS takes: up to `DAYS_AHEAD`, where a Sunday counts but cannot be booked."""
-    ahead = (today + timedelta(days=days) for days in range(DAYS_AHEAD + 1))
-    return [day for day in ahead if day.weekday() != 6]
+def open_slots(now: datetime) -> dict[date, list[Slot]]:
+    """The days that can be booked, with their slots. The TMS takes up to `DAYS_AHEAD` days, where a
+    Sunday counts but cannot be booked. It also takes a slot that is over today; we do not."""
+    now = now.astimezone(IST)
+    days = [now.date() + timedelta(days=ahead) for ahead in range(DAYS_AHEAD + 1)]
+    left = [slot for slot, hour in LAST_HOUR.items() if now.hour < hour]
+    slots = {day: left if day == days[0] else list(LAST_HOUR) for day in days}
+    return {day: open_ for day, open_ in slots.items() if open_ and day.weekday() != 6}
 
 
 class ShipmentChanges:
@@ -126,16 +133,20 @@ class ShipmentChanges:
     def today(self) -> date:
         return self._clock().astimezone(IST).date()
 
-    def day(self, date_iso: str) -> date:
-        """A day we deliver on."""
+    def day(self, date_iso: str, slot: Slot) -> date:
+        """The day, if we can deliver on it in that slot."""
         try:
             day = date.fromisoformat(date_iso)
         except ValueError:
             raise Refused("REFUSED: write the date as YYYY-MM-DD.") from None
-        today = self.today()
-        if day not in delivery_days(today):
-            last = today + timedelta(days=DAYS_AHEAD)
-            raise Refused(f"REFUSED: offer a day from {today} to {last}, not a Sunday.")
+        bookable = open_slots(self._clock())
+        if day not in bookable:
+            raise Refused(
+                f"REFUSED: offer a day from {min(bookable)} to {max(bookable)}, not a Sunday."
+            )
+        if slot not in bookable[day]:
+            left = " or ".join(bookable[day])
+            raise Refused(f"REFUSED: the {slot} is over today. Offer today {left}, or a later day.")
         return day
 
     async def serviceable(self, pincode: str) -> None:
@@ -201,7 +212,8 @@ class ShipmentChanges:
         async with self.lock(awb):
             try:
                 if change.action == "reschedule":
-                    return await self.reschedule(awb, self.day(change.date), change.slot, team=True)
+                    day = self.day(change.date, change.slot)
+                    return await self.reschedule(awb, day, change.slot, team=True)
                 if change.action == "address":
                     return await self.address(
                         awb, change.line1, change.city, change.pincode, change.landmark, team=True

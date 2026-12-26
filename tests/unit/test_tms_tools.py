@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,7 +13,7 @@ from langgraph.store.memory import InMemoryStore
 from ndr_agent.adapters.channel import StoreChannel
 from ndr_agent.adapters.conversations import ConversationStore
 from ndr_agent.adapters.tms import RateLimiter, TmsClient
-from ndr_agent.changes import NOT_CONFIRMED, delivery_days, tidy_address
+from ndr_agent.changes import IST, NOT_CONFIRMED, open_slots, tidy_address
 from ndr_agent.tools.tms_tools import NOT_OURS, build_tms_tools
 from tests.fake_tms import FakeTms
 
@@ -329,4 +329,32 @@ async def test_someone_who_asks_for_a_person_gets_one_at_once() -> None:
     ],
 )
 def test_a_sunday_uses_up_one_of_the_days_ahead(today: date, days: list[int]) -> None:
-    assert [day.day for day in delivery_days(today)] == days
+    morning = datetime.combine(today, time(9), IST)
+    assert [day.day for day in open_slots(morning)] == days
+
+
+@pytest.mark.parametrize(
+    ("at", "left"),
+    [
+        (time(11, 59), ["morning", "afternoon", "evening"]),
+        (time(12), ["afternoon", "evening"]),
+        (time(16), ["evening"]),
+        (time(19, 59), ["evening"]),
+        (time(20), None),  # today is gone
+    ],
+)
+def test_a_slot_that_is_over_today_is_not_open(at: time, left: list[str] | None) -> None:
+    today = date(2026, 12, 22)
+    slots = open_slots(datetime.combine(today, at, IST).astimezone(UTC))
+    assert slots.get(today) == left
+    assert slots[date(2026, 12, 23)] == ["morning", "afternoon", "evening"]
+
+
+async def test_a_slot_that_is_over_is_refused_even_after_a_yes() -> None:
+    rig = await Rig().open()  # it is 15:30 in India
+    answer = await rig.call("reschedule", date_iso="2026-12-22", slot="morning")
+    assert answer == (
+        "REFUSED: the morning is over today. Offer today afternoon or evening, or a later day."
+    )
+    assert rig.tms.writes() == []
+    assert (await rig.call("reschedule", date_iso="2026-12-22", slot="evening")).startswith("DONE")

@@ -205,7 +205,7 @@ async def test_a_phone_number_from_a_tool_or_an_earlier_reply_is_masked_too() ->
 
 
 def _note(**settings: Any) -> str:
-    update = TodayMiddleware(clock=lambda: NOW, **settings).before_model(
+    update = TodayMiddleware(**{"clock": lambda: NOW} | settings).before_model(
         {"messages": [HumanMessage("kb tk milega", id="1")]}, None
     )
     return update["messages"][0].text
@@ -213,6 +213,16 @@ def _note(**settings: Any) -> str:
 
 def test_the_model_is_told_which_language_to_answer_in() -> None:
     assert "Answer in Hindi, in Devanagari script, whatever language" in _note(opened_in="hi")
+
+
+def test_the_model_is_told_only_the_slots_that_are_left_today() -> None:
+    def days(utc_hour: int) -> str:
+        now = datetime(2026, 12, 22, utc_hour, 0, tzinfo=UTC)
+        return _note(clock=lambda: now)
+
+    assert "booked for: Tuesday 2026-12-22 (afternoon or evening only), Wed" in days(8)
+    assert "booked for: Tuesday 2026-12-22, Wednesday" in days(4)
+    assert "booked for: Wednesday 2026-12-23, Thursday" in days(15)
 
 
 def test_only_an_offered_language_is_named() -> None:

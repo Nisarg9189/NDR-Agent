@@ -110,7 +110,7 @@ def build_tms_tools(
         date_iso is YYYY-MM-DD: today to 3 days ahead in India, never a Sunday."""
         try:
             conversation = await current(runtime)
-            day = changes.day(date_iso)
+            day = changes.day(date_iso, slot)
             if not was_read_back(
                 await conversations.messages(conversation.id), day, slot, changes.today()
             ):

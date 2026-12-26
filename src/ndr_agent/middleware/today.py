@@ -1,5 +1,5 @@
 """Each turn starts with a note of today's date in India, so "kal" and "parso" mean real days, of
-the days that can be booked, and of the language to answer in: the model otherwise follows whatever
+the days and slots that can be booked, and of the language to answer in: the model otherwise follows whatever
 the customer typed last.
 
 It is a message after the customer's, not part of the system prompt, which would then change every
@@ -16,7 +16,7 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain_core.messages import HumanMessage
 
-from ndr_agent.changes import DAYS_AHEAD, IST, delivery_days
+from ndr_agent.changes import DAYS_AHEAD, IST, LAST_HOUR, open_slots
 from ndr_agent.messages import OPENING
 
 #: A date note's id starts with this, so code looking for what the customer said can skip it.
@@ -62,8 +62,12 @@ class TodayMiddleware(AgentMiddleware):
         now = self._clock().astimezone(IST)
         note = f"[Today is {now:%A %Y-%m-%d} in India. The time is {now:%H:%M}."
         # Left to count the days itself, the model offered a Monday that was four days away.
-        bookable = delivery_days(now.date())
-        days = ", ".join(f"{day:%A %Y-%m-%d}" for day in bookable)
+        # Not told the slots, it offered this morning's at noon.
+        days = ", ".join(
+            f"{day:%A %Y-%m-%d}"
+            + ("" if len(slots) == len(LAST_HOUR) else f" ({' or '.join(slots)} only)")
+            for day, slots in open_slots(now).items()
+        )
         late = now.date() + timedelta(days=DAYS_AHEAD + 1)
         note += (
             f" The only days a delivery can be booked for: {days}. Offer no other day: a Sunday "

@@ -11,16 +11,25 @@ const NAMES: Record<Change["action"], string> = {
 const ACTIONS = Object.keys(NAMES) as Change["action"][];
 /** The server checks again; this only saves the person from picking a day that is refused. */
 const DAYS_AHEAD = 3;
+/** The hour in India from which a slot can no longer be booked for the same day. */
+const LAST_HOUR = { Morning: 12, Afternoon: 16, Evening: 20 };
+
+function slotsLeft(ahead: number): string[] {
+  const hour = Number(new Date().toLocaleString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", hourCycle: "h23" }));
+  return Object.entries(LAST_HOUR).flatMap(([slot, last]) => (ahead > 0 || hour < last ? [slot] : []));
+}
 
 function deliveryDays(): HTMLOptionElement[] {
   const days = [];
   for (let ahead = 0; ahead <= DAYS_AHEAD; ahead++) {
     const at = new Date(Date.now() + ahead * 86_400_000);
     const part = (options: Intl.DateTimeFormatOptions) => at.toLocaleDateString("en-GB", { timeZone: "Asia/Kolkata", ...options });
-    if (part({ weekday: "short" }) === "Sun") continue;
+    if (part({ weekday: "short" }) === "Sun" || !slotsLeft(ahead).length) continue;
     const iso = at.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
     const name = ahead === 0 ? "Today" : ahead === 1 ? "Tomorrow" : part({ weekday: "long" });
-    days.push(new Option(`${name}, ${part({ day: "numeric", month: "short" })}`, iso));
+    const day = new Option(`${name}, ${part({ day: "numeric", month: "short" })}`, iso);
+    day.dataset.ahead = String(ahead);
+    days.push(day);
   }
   return days;
 }
@@ -55,8 +64,18 @@ export function changeBar(save: (change: Change) => Promise<void>) {
 
   function fields(action: Change["action"]): HTMLElement[] {
     if (action === "reschedule") {
-      const slots = ["morning", "afternoon", "evening"].map((slot) => new Option(slot[0]!.toUpperCase() + slot.slice(1), slot));
-      return [choice("date", "Day", deliveryDays()), choice("slot", "Slot", slots)];
+      const day = choice("date", "Day", deliveryDays());
+      const slot = choice("slot", "Slot", []);
+      const days = day.querySelector("select")!;
+      const slots = slot.querySelector("select")!;
+      const offer = () => {
+        const picked = slots.value;
+        const left = slotsLeft(Number(days.selectedOptions[0]!.dataset.ahead));
+        slots.replaceChildren(...left.map((name) => new Option(name, name.toLowerCase(), false, name.toLowerCase() === picked)));
+      };
+      days.addEventListener("change", offer);
+      offer();
+      return [day, slot];
     }
     if (action === "address") {
       return [

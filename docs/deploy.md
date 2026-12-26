@@ -2,7 +2,7 @@
 
 The app is online at <https://noilg.aiccloud.online>. One small server runs two containers, Postgres
 and the app. The hosting company's web server holds the HTTPS certificate and passes visitors on to
-port 80 of our server's private address. The address-masking model stays on Modal
+port 80 of my server's private address. The address-masking model stays on Modal
 (`deploy/modal_llm.py`); while it is asleep or down, the small models on the server mask instead.
 
 Needs: Docker with Compose, 2 CPUs, 2 GB of free memory (the app uses about 1 GB) and 5 GB of disk.
@@ -27,7 +27,7 @@ Neither the keys nor the models are in Git or in the image. Then, on the server,
 `/opt/ndr-agent/.env`:
 
 - Set `POSTGRES_PASSWORD` to the output of `openssl rand -hex 24`.
-- Set `APP_BIND=10.10.10.90:80`, our server's private address.
+- Set `APP_BIND=10.10.10.90:80`, my server's private address.
 - Set `PROXY_IP=37.187.159.43`, the web server in front.
 - Keep `NDR_EVAL_HOOKS=1` for the competition's tests, and leave `NDR_FEED` empty.
 - Run `chmod 600 .env`.

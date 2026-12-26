@@ -24,6 +24,7 @@ from ndr_agent.costs import Spend
 from ndr_agent.harness.privacy import mask
 from ndr_agent.runtime import Runtime, open_runtime
 from ndr_agent.signin import SignIn
+from ndr_agent.tracing import hide_chat_text
 
 
 class Entry(BaseModel):
@@ -61,6 +62,7 @@ def create_app(
     store: Any | None = None,
 ) -> FastAPI:
     """`model`, `transport` and `store` replace Gemini, the TMS and Postgres in tests."""
+    hide_chat_text()
     if eval_hooks is None:
         eval_hooks = os.environ.get("NDR_EVAL_HOOKS") == "1"
 

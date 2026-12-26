@@ -50,7 +50,7 @@ NOT_CONFIRMED = (
 )
 #: Added when it is kept (`later.py`).
 STILL_TRYING = (
-    " It is tried again on its own for some hours, and the customer gets a message once it is "
+    " It is tried again on its own for up to a day, and the customer gets a message once it is "
     "saved. Only if they no longer want it, call cancel_unsaved_change."
 )
 #: Each change's TMS route, which is its name in the timeline.

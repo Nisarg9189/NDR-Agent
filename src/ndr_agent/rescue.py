@@ -405,7 +405,7 @@ class Rescue:
     def _give_up(self, unsaved: Unsaved) -> str:
         if not self._later.ours(unsaved):
             return "the app restarted without this chat's TMS key"
-        return "the TMS did not work for hours" if self._later.expired(unsaved) else ""
+        return "the TMS did not save it for a day" if self._later.expired(unsaved) else ""
 
     async def _try_later(self, conversation_id: str) -> None:
         async with self._lock(conversation_id):

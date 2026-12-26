@@ -242,7 +242,7 @@ def _for_people(result: str) -> str:
     """Why a change was not saved, without what follows for the model."""
     if result.endswith(STILL_TRYING):
         return (
-            "The TMS cannot save this now. We keep trying for some hours, and the customer gets a "
+            "The TMS cannot save this now. We keep trying for up to a day, and the customer gets a "
             "message once it is saved."
         )
     if result == NOT_CONFIRMED:

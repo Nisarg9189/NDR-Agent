@@ -23,7 +23,7 @@ UNSAVED = ("ndr", "unsaved")
 SAVE = "save"
 #: Minutes before each try; the last one repeats.
 WAITS = (1, 2, 5, 10, 15)
-KEEP_TRYING = timedelta(hours=6)
+KEEP_TRYING = timedelta(hours=24)
 OPT_OUT = "opt_out"
 #: Changes that a newer one makes pointless. A return replaces them all.
 _REPLACED_BY = {
